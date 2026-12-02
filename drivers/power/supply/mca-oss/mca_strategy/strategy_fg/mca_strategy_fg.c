@@ -2901,6 +2901,7 @@ static int strategy_fg_ops_get_model_name(void *data, const char **model_name)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
 	const struct mca_hwid *hwid = mca_get_hwid_info();
+	char device_name_buf[MCA_FG_NAME_SIZE];
 	const char *device_name = NULL;
 
 	if (!fg || !fg->fg_init_flag)
@@ -2911,7 +2912,8 @@ static int strategy_fg_ops_get_model_name(void *data, const char **model_name)
 		goto country_select;
 	}
 
-	platform_fg_ops_get_device_name(FG_IC_MASTER, &device_name);
+	device_name = platform_fg_ops_copy_device_name(FG_IC_MASTER,
+		device_name_buf, sizeof(device_name_buf));
 	if (device_name) {
 		if (!strncmp(device_name, "BP4U", 4)) {
 			*model_name = fg->cfg.model_name;

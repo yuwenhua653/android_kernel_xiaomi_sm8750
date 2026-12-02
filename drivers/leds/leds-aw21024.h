@@ -229,7 +229,6 @@ struct aw21024 {
 	struct i2c_client *i2c;
 	struct device *dev;
 	struct led_classdev cdev;
-	struct work_struct brightness_work;
 	unsigned int clk_pwm;
 	bool apse_mode;
 	unsigned int dts_led_current;

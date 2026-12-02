@@ -1170,6 +1170,7 @@ static void sc8541_remove(struct i2c_client *client)
 {
 	struct sc8541_device *sc = i2c_get_clientdata(client);
 
+	mca_debugfs_remove_groups(sc);
 	sc8541_update_bits(sc, SC8541_REG_23, SC8541_ADC_EN_MASK, 0);
 	sc->charging_active = 0;
 }

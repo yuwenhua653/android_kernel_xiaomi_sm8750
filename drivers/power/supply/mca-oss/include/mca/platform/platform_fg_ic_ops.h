@@ -189,6 +189,13 @@ struct fuelguage_ic_ops {
 };
 int platform_fg_ic_ops_register(unsigned int ic_role, void *data,
 				struct fuelguage_ic_ops *platform_fg_ops);
+/* Remove the exact registration and wait for in-flight calls before freeing data. */
+int platform_fg_ic_ops_unregister(unsigned int role, void *data,
+				  struct fuelguage_ic_ops *ops);
+/* These return dst on success. The older char ** accessors borrow provider memory. */
+#define MCA_FG_NAME_SIZE 32
+const char *platform_fg_ops_copy_device_name(unsigned int role, char *dst, size_t size);
+const char *platform_fg_ops_copy_cell_name(unsigned int role, char *dst, size_t size);
 int platform_fg_ops_probe_ok(unsigned int ic_role, bool *ok);
 int platform_fg_ops_get_batt_info(unsigned int ic_role, void *info);
 int platform_fg_ops_get_soc(unsigned int ic_role);

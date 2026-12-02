@@ -64,9 +64,12 @@ static int ls_write_byte(struct sc7601_device *sc, u8 reg, u8 val)
 
 static int ls_update_bits(struct sc7601_device *sc, u8 reg, u8 mask, u8 val)
 {
-	u8 tmp = 0;
+	u8 tmp;
+	int ret;
 
-	ls_read_byte(sc, reg, &tmp);
+	ret = ls_read_byte(sc, reg, &tmp);
+	if (ret)
+		return ret;
 	tmp = (tmp & ~mask) | (val & mask);
 	return ls_write_byte(sc, reg, tmp);
 }
@@ -79,7 +82,11 @@ static int sc760x_set_lowpower_mode(struct sc7601_device *sc, bool enable)
 	ret = ls_update_bits(sc, SC7601_REG_04, SC7601_LOWPOWER_MASK,
 			     enable ? SC7601_LOWPOWER_MASK : 0);
 
-	ls_read_byte(sc, SC7601_REG_04, &val);
+	if (ret)
+		return ret;
+	ret = ls_read_byte(sc, SC7601_REG_04, &val);
+	if (ret)
+		return ret;
 	mca_log_err("%s read reg: 0x%02x, data 0x%02x\n", sc->log_tag,
 		    SC7601_REG_04, val);
 	return ret;
@@ -276,43 +283,52 @@ static int sc7601_parse_dt(struct sc7601_device *sc)
 	return 0;
 }
 
-static void sc7601_init_device(struct sc7601_device *sc)
+static int sc7601_init_device(struct sc7601_device *sc)
 {
-	int limit, prechg, vfc, bat_ovp;
+	int limit, prechg, vfc, bat_ovp, ret;
 	u8 val;
 
-	ls_update_bits(sc, SC7601_REG_04, SC7601_REG04_EN_MASK,
-		       SC7601_REG04_EN_MASK);
+	ret = ls_update_bits(sc, SC7601_REG_04, SC7601_REG04_EN_MASK,
+			     SC7601_REG04_EN_MASK);
+	if (ret)
+		return ret;
 
 	limit = sc->limit_chg_curr < 51 ? 50 : sc->limit_chg_curr;
-	ls_write_byte(sc, SC7601_REG_01, (limit - 50) / 50);
+	ret = ls_write_byte(sc, SC7601_REG_01, (limit - 50) / 50);
+	if (ret)
+		return ret;
 
-	ls_write_byte(sc, SC7601_REG_02, 0x0b);
-	ls_write_byte(sc, SC7601_REG_03, 0x90);
+	ret = ls_write_byte(sc, SC7601_REG_02, 0x0b);
+	if (ret)
+		return ret;
+	ret = ls_write_byte(sc, SC7601_REG_03, 0x90);
+	if (ret)
+		return ret;
 
-	sc760x_set_lowpower_mode(sc, true);
+	ret = sc760x_set_lowpower_mode(sc, true);
+	if (ret)
+		return ret;
 
 	bat_ovp = sc->bat_ovp < 4001 ? 4000 : sc->bat_ovp;
-	val = 0;
-	ls_read_byte(sc, SC7601_REG_08, &val);
-	val = (val & 0x83) |
-	      ((((((bat_ovp - 4000) >> 1) & 0x7fff) * 0x147b) >> 15) & 0x7c);
-	ls_write_byte(sc, SC7601_REG_08, val);
+	val = ((((((bat_ovp - 4000) >> 1) & 0x7fff) * 0x147b) >> 15) & 0x7c);
+	ret = ls_update_bits(sc, SC7601_REG_08, 0x7c, val);
+	if (ret)
+		return ret;
 
 	prechg = sc->pre_chg_curr < 51 ? 50 : sc->pre_chg_curr;
-	val = 0;
-	ls_read_byte(sc, SC7601_REG_06, &val);
-	val = (val & 0x0f) |
-	      ((((((prechg - 50) >> 1) & 0x7fff) * 0x147b) >> 13) & 0x7ff0);
-	ls_write_byte(sc, SC7601_REG_06, val);
+	val = ((((((prechg - 50) >> 1) & 0x7fff) * 0x147b) >> 13) & 0xf0);
+	ret = ls_update_bits(sc, SC7601_REG_06, 0xf0, val);
+	if (ret)
+		return ret;
 
 	vfc = sc->vfc_chg_volt < 51 ? 50 : sc->vfc_chg_volt;
-	val = 0;
-	ls_read_byte(sc, SC7601_REG_06, &val);
-	val = (val & 0xf0) | (((vfc - 0xaf0) / 50) & 0x0f);
-	ls_write_byte(sc, SC7601_REG_06, val);
+	val = (((vfc - 0xaf0) / 50) & 0x0f);
+	ret = ls_update_bits(sc, SC7601_REG_06, 0x0f, val);
+	if (ret)
+		return ret;
 
 	mca_log_err("%s success to init load switch device\n", sc->log_tag);
+	return 0;
 }
 
 static void sc760x_dev_dump(struct sc7601_device *sc)
@@ -355,10 +371,16 @@ static int sc7601_probe(struct i2c_client *client)
 		return ret;
 	}
 
-	ls_update_bits(sc, SC7601_REG_04, SC7601_REG04_EN_MASK,
-		       SC7601_REG04_EN_MASK);
-	platform_class_loadsw_register_ops(sc->role, &sc7601_chg_ops, sc);
-	sc7601_init_device(sc);
+	ret = ls_update_bits(sc, SC7601_REG_04, SC7601_REG04_EN_MASK,
+			     SC7601_REG04_EN_MASK);
+	if (ret)
+		return ret;
+	ret = sc7601_init_device(sc);
+	if (ret)
+		return ret;
+	ret = platform_class_loadsw_register_ops(sc->role, &sc7601_chg_ops, sc);
+	if (ret)
+		return ret;
 
 	sc->present = true;
 	sc760x_dev_dump(sc);
@@ -375,6 +397,7 @@ static int sc7601_probe(struct i2c_client *client)
 
 static void sc_loadswitch_remove(struct i2c_client *client)
 {
+	mca_debugfs_remove_groups(i2c_get_clientdata(client));
 }
 
 static void sc_loadswitch_shutdown(struct i2c_client *client)

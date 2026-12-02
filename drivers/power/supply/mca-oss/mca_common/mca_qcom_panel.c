@@ -19,10 +19,9 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/device.h>
-#include <linux/delay.h>
+#include <linux/spinlock.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
-#include <linux/workqueue.h>
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
@@ -39,7 +38,6 @@
 struct mca_panel_dev {
 	struct device *dev;
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
-	struct delayed_work panel_notify_register_work;
 	void *notifier_cookie;
 #endif
 
@@ -47,21 +45,30 @@ struct mca_panel_dev {
 	int hbm_state;
 };
 
+static DEFINE_SPINLOCK(panel_state_lock);
 static struct mca_panel_dev *g_panel;
 
 int mca_panel_get_screen_state(void)
 {
-	if (!g_panel)
-		return 0;
-	return g_panel->screen_state;
+	unsigned long flags;
+	int state;
+
+	spin_lock_irqsave(&panel_state_lock, flags);
+	state = g_panel ? g_panel->screen_state : 0;
+	spin_unlock_irqrestore(&panel_state_lock, flags);
+	return state;
 }
 EXPORT_SYMBOL(mca_panel_get_screen_state);
 
 int mca_panel_get_hbm_state(void)
 {
-	if (!g_panel)
-		return 0;
-	return g_panel->hbm_state;
+	unsigned long flags;
+	int state;
+
+	spin_lock_irqsave(&panel_state_lock, flags);
+	state = g_panel ? g_panel->hbm_state : 0;
+	spin_unlock_irqrestore(&panel_state_lock, flags);
+	return state;
 }
 EXPORT_SYMBOL(mca_panel_get_hbm_state);
 
@@ -72,6 +79,9 @@ mca_panel_event_notifier_callback(enum panel_event_notifier_tag tag,
 				  void *data)
 {
 	struct mca_panel_dev *panel_dev = data;
+	unsigned long flags;
+	unsigned long event;
+	int state;
 
 	(void)tag;
 
@@ -84,24 +94,26 @@ mca_panel_event_notifier_callback(enum panel_event_notifier_tag tag,
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_BLANK:
 	case DRM_PANEL_EVENT_UNBLANK:
-		panel_dev->screen_state =
-			notification->notif_type == DRM_PANEL_EVENT_BLANK ? 0 : 1;
-		mca_event_block_notify(MCA_EVENT_TYPE_PANEL,
-				       MCA_EVENT_PANEL_SCREEN_STATE_CHANGE,
-				       &panel_dev->screen_state);
+		state = notification->notif_type == DRM_PANEL_EVENT_UNBLANK;
+		event = MCA_EVENT_PANEL_SCREEN_STATE_CHANGE;
 		break;
 	case DRM_PANEL_EVENT_HBM_ON:
 	case DRM_PANEL_EVENT_HBM_OFF:
-		panel_dev->hbm_state =
-			notification->notif_type == DRM_PANEL_EVENT_HBM_ON ? 1 : 0;
-		mca_event_block_notify(MCA_EVENT_TYPE_PANEL,
-				       MCA_EVENT_PANEL_HBM_STATE_CHANGE,
-				       &panel_dev->hbm_state);
+		state = notification->notif_type == DRM_PANEL_EVENT_HBM_ON;
+		event = MCA_EVENT_PANEL_HBM_STATE_CHANGE;
 		break;
 	default:
-		mca_log_debug("Ignore panel event: %d\n", notification->notif_type);
-		break;
+		return;
 	}
+
+	spin_lock_irqsave(&panel_state_lock, flags);
+	if (event == MCA_EVENT_PANEL_SCREEN_STATE_CHANGE)
+		panel_dev->screen_state = state;
+	else
+		panel_dev->hbm_state = state;
+	spin_unlock_irqrestore(&panel_state_lock, flags);
+
+	mca_event_block_notify(MCA_EVENT_TYPE_PANEL, event, &state);
 }
 
 static int mca_panel_register_panel_notifier(struct mca_panel_dev *panel_dev)
@@ -114,103 +126,69 @@ static int mca_panel_register_panel_notifier(struct mca_panel_dev *panel_dev)
 	int rc = -ENODEV;
 
 	node = of_find_node_by_name(NULL, "charge-screen");
-	if (!node) {
-		of_node_put(node);
-		mca_log_err("ERROR: Cannot find node with panel!");
+	if (!node)
 		return -ENODEV;
-	}
 
 	count = of_count_phandle_with_args(node, "panel", NULL);
-	if (count <= 0) {
-		of_node_put(node);
-		return -ENODEV;
-	}
-
 	for (i = 0; i < count; i++) {
 		pnode = of_parse_phandle(node, "panel", i);
+		if (!pnode)
+			continue;
 		panel = of_drm_find_panel(pnode);
-		if (!IS_ERR_OR_NULL(panel))
-			break;
-
-		rc = PTR_ERR(panel);
-		if (!rc)
-			rc = -ENODEV;
-		mca_log_err("Failed to find active panel, rc=%d\n", rc);
-		panel = NULL;
 		of_node_put(pnode);
-	}
+		if (IS_ERR_OR_NULL(panel)) {
+			if (PTR_ERR_OR_ZERO(panel) == -EPROBE_DEFER)
+				rc = -EPROBE_DEFER;
+			continue;
+		}
 
-	if (pnode && panel) {
 		cookie = panel_event_notifier_register(
 			PANEL_EVENT_NOTIFICATION_PRIMARY,
 			PANEL_EVENT_NOTIFIER_CLIENT_BATTERY_CHARGER, panel,
-			mca_panel_event_notifier_callback, (void *)panel_dev);
-
+			mca_panel_event_notifier_callback, panel_dev);
 		if (IS_ERR_OR_NULL(cookie)) {
-			rc = IS_ERR(cookie) ? PTR_ERR(cookie) : -EINVAL;
-			mca_log_err(
-				"Failed to register panel event notifier, rc=%d\n",
-				rc);
-			of_node_put(node);
-			of_node_put(pnode);
-			return rc;
+			rc = cookie ? PTR_ERR(cookie) : -EINVAL;
+			break;
 		}
-
 		panel_dev->notifier_cookie = cookie;
-		of_node_put(node);
-		of_node_put(pnode);
-		mca_log_info("register panel notifier successful\n");
-		return 0;
+		rc = 0;
+		break;
 	}
-
 	of_node_put(node);
-	return -ENODEV;
-}
-
-static void mca_panel_register_panel_notifier_work(struct work_struct *work)
-{
-	struct mca_panel_dev *panel_dev = container_of(
-		work, struct mca_panel_dev, panel_notify_register_work.work);
-	static int retry_count = 3;
-
-	mca_panel_register_panel_notifier(panel_dev);
-
-	if (retry_count-- && !panel_dev->notifier_cookie) {
-		mca_log_err("retry register panel notifier, retry_count = %d\n",
-			    retry_count);
-		schedule_delayed_work(&panel_dev->panel_notify_register_work,
-				      msecs_to_jiffies(5000));
-	}
+	return rc;
 }
 #endif
 
 static int mca_panel_probe(struct platform_device *pdev)
 {
 	struct mca_panel_dev *panel_dev;
-	static int probe_cnt;
-
-	mca_log_info("probe_cnt = %d\n", ++probe_cnt);
+	unsigned long flags;
+	int rc = 0;
 
 	panel_dev = devm_kzalloc(&pdev->dev, sizeof(*panel_dev), GFP_KERNEL);
-	if (!panel_dev) {
-		mca_log_err("out of memory\n");
+	if (!panel_dev)
 		return -ENOMEM;
-	}
 
 	panel_dev->dev = &pdev->dev;
-	panel_dev->screen_state = 0;
-	panel_dev->hbm_state = 0;
-	platform_set_drvdata(pdev, panel_dev);
-	g_panel = panel_dev;
+	spin_lock_irqsave(&panel_state_lock, flags);
+	if (g_panel)
+		rc = -EBUSY;
+	else
+		g_panel = panel_dev;
+	spin_unlock_irqrestore(&panel_state_lock, flags);
+	if (rc)
+		return rc;
 
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
-	INIT_DELAYED_WORK(&panel_dev->panel_notify_register_work,
-			  mca_panel_register_panel_notifier_work);
-	schedule_delayed_work(&panel_dev->panel_notify_register_work,
-			      msecs_to_jiffies(5000));
+	rc = mca_panel_register_panel_notifier(panel_dev);
+	if (rc) {
+		spin_lock_irqsave(&panel_state_lock, flags);
+		g_panel = NULL;
+		spin_unlock_irqrestore(&panel_state_lock, flags);
+		return dev_err_probe(&pdev->dev, rc, "register panel notifier\n");
+	}
 #endif
-
-	mca_log_err("probe OK");
+	platform_set_drvdata(pdev, panel_dev);
 	return 0;
 }
 
@@ -222,17 +200,16 @@ static const struct of_device_id match_table[] = {
 static int mca_panel_remove(struct platform_device *pdev)
 {
 	struct mca_panel_dev *panel_dev = platform_get_drvdata(pdev);
+	unsigned long flags;
 
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
-	cancel_delayed_work_sync(&panel_dev->panel_notify_register_work);
-	if (!IS_ERR_OR_NULL(panel_dev->notifier_cookie))
-		panel_event_notifier_unregister(panel_dev->notifier_cookie);
+	panel_event_notifier_unregister_sync(panel_dev->notifier_cookie);
 #endif
 
+	spin_lock_irqsave(&panel_state_lock, flags);
 	if (g_panel == panel_dev)
 		g_panel = NULL;
-
-	devm_kfree(&pdev->dev, panel_dev);
+	spin_unlock_irqrestore(&panel_state_lock, flags);
 	return 0;
 }
 

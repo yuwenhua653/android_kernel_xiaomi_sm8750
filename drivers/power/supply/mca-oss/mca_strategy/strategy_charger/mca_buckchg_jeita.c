@@ -911,6 +911,7 @@ static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
 	struct mca_buckchg_jeita_para *flip_jeita_info = &info->flip_jeita_para;
 	struct device_node *node = info->dev->of_node;
 	const struct mca_hwid *hwid = mca_get_hwid_info();
+	char dev_name_buf[MCA_FG_NAME_SIZE];
 	const char *dev_name = NULL;
 	int ret;
 
@@ -943,7 +944,8 @@ static int mca_buckchg_jeita_parse_dt(struct mca_buckchg_jeita_dev *info)
 	info->has_tmp_batt_para =
 		of_property_read_bool(node, "has-tmp-batt-para");
 	if (info->has_tmp_batt_para) {
-		platform_fg_ops_get_device_name(FG_IC_MASTER, &dev_name);
+		dev_name = platform_fg_ops_copy_device_name(FG_IC_MASTER,
+			dev_name_buf, sizeof(dev_name_buf));
 		if (!dev_name) {
 			mca_log_err("get device name fail, wait for it\n");
 			return -EINVAL;

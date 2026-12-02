@@ -163,6 +163,7 @@ static void ut_test_parse_dt_work(struct work_struct *work)
 	const char *cycle_step_curr = NULL;
 	const char *temp_term_curr = NULL;
 	const char *thermal = NULL;
+	char devname_buf[MCA_FG_NAME_SIZE];
 	const char *devname = NULL;
 	bool has_lossless;
 	char key[64];
@@ -187,7 +188,8 @@ static void ut_test_parse_dt_work(struct work_struct *work)
 	}
 
 	if (of_find_property(node, "has-tmp-batt-para", NULL)) {
-		platform_fg_ops_get_device_name(0, &devname);
+		devname = platform_fg_ops_copy_device_name(0,
+			devname_buf, sizeof(devname_buf));
 		if (!devname) {
 			mca_log_err("get device name fail, wait for it\n");
 			return;

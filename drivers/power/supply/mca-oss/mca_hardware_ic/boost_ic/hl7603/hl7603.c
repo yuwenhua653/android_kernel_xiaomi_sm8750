@@ -203,6 +203,7 @@ static void hl7603_remove(struct i2c_client *client)
 {
 	struct boost_bypass_dev *info = i2c_get_clientdata(client);
 
+	mca_debugfs_remove_groups(info);
 	mca_event_block_notify_unregister(MCA_EVENT_TYPE_PANEL,
 					  &info->panel_nb);
 	devm_kfree(&client->dev, info);

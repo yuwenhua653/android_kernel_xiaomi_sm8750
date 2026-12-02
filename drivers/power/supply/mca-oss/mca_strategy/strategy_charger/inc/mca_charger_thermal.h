@@ -139,7 +139,6 @@ struct mca_thermal_info {
 	struct mca_thermal_ctrl_info wireless_ctrl_info;
 	struct mca_buck_jeita_smartchg_data smartchg_data;
 
-	const char *batt_cell_name;
 	int support_multi_wired_sic;
 	int wired_sic_count;
 	const char *wired_sic_select[BATT_CELL_SELECT_MAX];

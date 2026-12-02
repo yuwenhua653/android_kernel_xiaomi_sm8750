@@ -158,12 +158,14 @@ static int cp_read_i2c_block_data(struct i2c_client *client, u8 reg,
 static int cp_update_bits(struct i2c_client *client, u8 reg, u8 mask, u8 val)
 {
 	u8 tmp;
+	int ret;
 
-	cp_read_byte(client, reg, &tmp);
+	ret = cp_read_byte(client, reg, &tmp);
+	if (ret)
+		return ret;
 	tmp &= ~mask;
 	tmp |= val & mask;
-	cp_write_byte(client, reg, tmp);
-	return 0;
+	return cp_write_byte(client, reg, tmp);
 }
 /***********************end **********************/
 
@@ -491,7 +493,8 @@ static int sc8581_set_wpcovp_th(struct sc8581_device *bq, int threshold)
 }
 /* SC8581_BUS_OVP */
 #define RANGE_MIN_MAX 2
-static int sc8581_set_busovp_th(struct sc8581_device *bq, int threshold)
+static int sc8581_set_busovp_th(struct sc8581_device *bq, int threshold,
+				int work_mode)
 {
 	int ret = 0;
 	u8 val;
@@ -516,12 +519,12 @@ static int sc8581_set_busovp_th(struct sc8581_device *bq, int threshold)
 		ovp_th_range[CP_MODE_DIV1][1] = 5500;
 	}
 	mca_log_info("%s threshold= %d, min = %d, max =%d\n", bq->log_tag,
-		     threshold, ovp_th_range[bq->work_mode][0],
-		     ovp_th_range[bq->work_mode][1]);
-	if (threshold < ovp_th_range[bq->work_mode][0])
-		threshold = ovp_th_range[bq->work_mode][0];
-	else if (threshold > ovp_th_range[bq->work_mode][1])
-		threshold = ovp_th_range[bq->work_mode][1];
+		     threshold, ovp_th_range[work_mode][0],
+		     ovp_th_range[work_mode][1]);
+	if (threshold < ovp_th_range[work_mode][0])
+		threshold = ovp_th_range[work_mode][0];
+	else if (threshold > ovp_th_range[work_mode][1])
+		threshold = ovp_th_range[work_mode][1];
 
 	switch (bq->chip_vendor) {
 	case SC8585:
@@ -549,7 +552,7 @@ static int sc8581_set_busovp_th(struct sc8581_device *bq, int threshold)
 		return -1;
 	}
 
-	val = (threshold - base[bq->work_mode]) / lsb[bq->work_mode];
+	val = (threshold - base[work_mode]) / lsb[work_mode];
 
 	mca_log_info("%s bus_ovpth= %d, val = %d\n", bq->log_tag, threshold,
 		     val);
@@ -895,46 +898,50 @@ static int sc8581_set_reg_reset(struct sc8581_device *bq)
 static int sc8581_set_operation_mode(struct sc8581_device *bq,
 				     int operation_mode)
 {
-	int ret = 0;
+	int ret, work_mode;
 	u8 val;
 
 	switch (operation_mode) {
 	case SC8581_FORWARD_4_1_CHARGER_MODE:
 	case SC8581_REVERSE_1_4_CONVERTER_MODE:
 		val = operation_mode;
-		bq->work_mode = CP_MODE_DIV4;
+		work_mode = CP_MODE_DIV4;
 		break;
 	case SC8581_FORWARD_2_1_CHARGER_MODE:
 	case SC8581_REVERSE_1_2_CONVERTER_MODE:
 		val = operation_mode;
-		bq->work_mode = CP_MODE_DIV2;
+		work_mode = CP_MODE_DIV2;
 		break;
 	case SC8581_FORWARD_1_1_CHARGER_MODE:
 	case SC8581_REVERSE_1_1_CONVERTER_MODE:
 		val = operation_mode;
-		bq->work_mode = CP_MODE_DIV1;
+		work_mode = CP_MODE_DIV1;
 		break;
 	case SC8581_FORWARD_1_1_CHARGER_MODE_REVERSEED:
 		val = SC8581_FORWARD_1_1_CHARGER_MODE;
-		bq->work_mode = CP_MODE_DIV1;
+		work_mode = CP_MODE_DIV1;
 		break;
 	case SC8581_REVERSE_1_1_CONVERTER_MODE_REVERSED:
 		val = SC8581_REVERSE_1_1_CONVERTER_MODE;
-		bq->work_mode = CP_MODE_DIV1;
+		work_mode = CP_MODE_DIV1;
 		break;
 	default:
 		mca_log_info("%s operation mode error%d\n", bq->log_tag,
 			     operation_mode);
 		return -1;
-		break;
 	}
-	bq->operation_mode = val;
 
-	ret = sc8581_init_protection(bq, bq->work_mode);
+	ret = sc8581_init_protection(bq, work_mode);
+	if (ret)
+		return ret;
 	mca_log_info("%s set operation mode %d reg %d work_mode %d\n",
-		     bq->log_tag, operation_mode, val, bq->work_mode);
-	val <<= SC8581_MODE_SHIFT;
-	ret = cp_update_bits(bq->client, SC8581_REG_0E, SC8581_MODE_MASK, val);
+		     bq->log_tag, operation_mode, val, work_mode);
+	ret = cp_update_bits(bq->client, SC8581_REG_0E, SC8581_MODE_MASK,
+			     val << SC8581_MODE_SHIFT);
+	if (!ret) {
+		bq->work_mode = work_mode;
+		bq->operation_mode = val;
+	}
 	return ret;
 }
 
@@ -1615,114 +1622,170 @@ static int sc8581_init_int_src(struct sc8581_device *bq)
 
 static int sc8581_init_protection(struct sc8581_device *cp, int work_mode)
 {
-	int ret = 0;
+	int ret;
 
 	ret = sc8581_enable_batovp(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_batocp(cp, false);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_busocp(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_busucp(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_pmid2outovp(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_pmid2outuvp(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_batovp_alarm(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_enable_busocp_alarm(cp, true);
+	if (ret)
+		return ret;
 	ret = sc8581_set_batovp_th(cp, cp->cfg.bat_ovp_th);
+	if (ret)
+		return ret;
 	ret = sc8581_set_batocp_th(cp, BAT_OCP_TH);
+	if (ret)
+		return ret;
 	ret = sc8581_set_batovp_alarm_th(cp, cp->cfg.bat_ovp_alarm_th);
-	ret = sc8581_set_busovp_th(cp, cp->cfg.bus_ovp_th[work_mode]);
+	if (ret)
+		return ret;
+	ret = sc8581_set_busovp_th(cp, cp->cfg.bus_ovp_th[work_mode], work_mode);
+	if (ret)
+		return ret;
 	ret = sc8581_set_usbovp_th(cp, cp->cfg.usb_ovp_th[work_mode]);
+	if (ret)
+		return ret;
 	ret = sc8581_set_busocp_th(cp, cp->cfg.bus_ocp_th[work_mode]);
+	if (ret)
+		return ret;
 
 	ret = sc8581_set_wpcovp_th(cp, cp->cfg.wpc_ovp_th);
+	if (ret)
+		return ret;
 	ret = sc8581_set_outovp_th(cp, cp->cfg.out_ovp_th);
+	if (ret)
+		return ret;
 	ret = sc8581_set_pmid2outuvp_th(cp, cp->cfg.pmid2out_uvp_th);
-	ret = sc8581_set_pmid2outovp_th(cp, cp->cfg.pmid2out_ovp_th);
-
-	return ret;
+	if (ret)
+		return ret;
+	return sc8581_set_pmid2outovp_th(cp, cp->cfg.pmid2out_ovp_th);
 }
 
 static int sc8581_init_adc(struct sc8581_device *cp)
 {
-	sc8581_set_adc_scanrate(cp, false);
-	sc8581_set_adc_scan(cp, ADC_IBUS, true);
-	sc8581_set_adc_scan(cp, ADC_VBUS, true);
-	sc8581_set_adc_scan(cp, ADC_VUSB, true);
-	sc8581_set_adc_scan(cp, ADC_VWPC, true);
-	sc8581_set_adc_scan(cp, ADC_VOUT, true);
-	sc8581_set_adc_scan(cp, ADC_VBAT, true);
-	if (cp->chip_vendor != SC8585) {
-		sc8581_set_adc_scan(cp, ADC_IBAT, true);
-		sc8581_set_adc_scan(cp, ADC_TBAT, true);
-	}
-	sc8581_set_adc_scan(cp, ADC_TDIE, true);
-	sc8581_enable_adc(cp, false);
+	static const int channels[] = {
+		ADC_IBUS, ADC_VBUS, ADC_VUSB, ADC_VWPC, ADC_VOUT,
+		ADC_VBAT, ADC_IBAT, ADC_TBAT, ADC_TDIE,
+	};
+	int i, ret;
 
-	return 0;
+	ret = sc8581_set_adc_scanrate(cp, false);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(channels); i++) {
+		if (cp->chip_vendor == SC8585 &&
+		    (channels[i] == ADC_IBAT || channels[i] == ADC_TBAT))
+			continue;
+		ret = sc8581_set_adc_scan(cp, channels[i], true);
+		if (ret)
+			return ret;
+	}
+	return sc8581_enable_adc(cp, false);
+}
+
+static int sc8581_configure_device(struct sc8581_device *cp)
+{
+	int ret;
+
+	ret = sc8581_enable_acdrv_manual_ovpgate_wpcgate(cp, 1);
+	if (ret)
+		return ret;
+	ret = sc8581_set_ss_timeout(cp, SC8581_SS_TIMEOUT_5120MS);
+	if (ret)
+		return ret;
+	ret = sc8581_set_ucp_fall_dg(cp, SC8581_BUS_UCP_FALL_DG_5MS);
+	if (ret)
+		return ret;
+	if (cp->chip_vendor != SC8585) {
+		ret = sc8581_set_acdrv_up(cp, true);
+		if (ret)
+			return ret;
+		ret = sc8581_set_sense_resistor(cp, 1);
+		if (ret)
+			return ret;
+		ret = sc8581_set_enable_tsbat(cp, SC8581_TSBAT_DISABLE);
+		if (ret)
+			return ret;
+	}
+	ret = sc8581_set_sync(cp, SC8581_SYNC_NO_SHIFT);
+	if (ret)
+		return ret;
+	ret = sc8581_set_ovpgate_on_dg_set(cp,
+					    SC8581_OVPGATE_ON_DG_20MS);
+	if (ret)
+		return ret;
+	ret = sc8581_init_adc(cp);
+	if (ret)
+		return ret;
+	ret = sc8581_init_int_src(cp);
+	if (ret)
+		return ret;
+	ret = sc8581_set_operation_mode(cp, SC8581_FORWARD_2_1_CHARGER_MODE);
+	if (ret)
+		return ret;
+	if (cp->chip_vendor == SC8581) {
+		ret = sc8581_tsbat_flt_dis(cp,
+					    SC8581_TSBAT_FLT_DISABLE);
+		if (ret)
+			return ret;
+		ret = sc8581_pin_diag_dis(cp,
+					   SC8581_PIN_DIAG_DIS_DISABLE);
+		if (ret)
+			return ret;
+	}
+
+	if (cp->chip_vendor == SC8585) {
+		cp->fsw_cfg.min = SC8585_FSW_MIN;
+		cp->fsw_cfg.max = SC8585_FSW_MAX;
+		cp->fsw_cfg.step = SC8585_FSW_STEP;
+	} else {
+		cp->fsw_cfg.min = SC8581_FSW_MIN;
+		cp->fsw_cfg.max = SC8581_FSW_MAX;
+		cp->fsw_cfg.step = SC8581_FSW_STEP;
+	}
+
+	if (cp->cp_role == SC8581_MASTER || cp->cp_role == SC8581_SLAVE) {
+		ret = sc8581_set_fsw(cp, CP_DEFAULT_FSW);
+		if (ret)
+			return ret;
+	}
+	return cp_write_byte(cp->client, SC8581_REG_42, 0x82);
 }
 
 static int sc8581_init_device(struct sc8581_device *cp)
 {
-	int ret = 0;
-	int retry_cnt = 0;
+	int ret, attempt;
 
-	sc8581_set_reg_reset(cp);
-	sc8581_enable_parallel_func(cp, false);
+	ret = sc8581_set_reg_reset(cp);
+	if (ret)
+		return ret;
+	ret = sc8581_enable_parallel_func(cp, false);
+	if (ret)
+		return ret;
 
-	while (retry_cnt < ERROR_RECOVERY_COUNT) {
-		sc8581_enable_acdrv_manual_ovpgate_wpcgate(cp, 1);
-		ret |= sc8581_set_ss_timeout(cp, SC8581_SS_TIMEOUT_5120MS);
-		ret |= sc8581_set_ucp_fall_dg(cp, SC8581_BUS_UCP_FALL_DG_5MS);
-		if (cp->chip_vendor != SC8585) {
-			ret |= sc8581_set_acdrv_up(cp, true);
-			ret |= sc8581_set_sense_resistor(cp, 1);
-			ret |= sc8581_set_enable_tsbat(cp,
-						       SC8581_TSBAT_DISABLE);
-		}
-		ret |= sc8581_set_sync(cp, SC8581_SYNC_NO_SHIFT);
-		ret |= sc8581_set_ovpgate_on_dg_set(cp,
-						    SC8581_OVPGATE_ON_DG_20MS);
-		ret |= sc8581_init_adc(cp);
-		ret |= sc8581_init_int_src(cp);
-		ret |= sc8581_set_operation_mode(
-			cp, SC8581_FORWARD_2_1_CHARGER_MODE);
-		if (cp->chip_vendor == SC8581) {
-			ret |= sc8581_tsbat_flt_dis(cp,
-						    SC8581_TSBAT_FLT_DISABLE);
-			ret |= sc8581_pin_diag_dis(cp,
-						   SC8581_PIN_DIAG_DIS_DISABLE);
-		}
-
-		if (cp->chip_vendor == SC8585) {
-			cp->fsw_cfg.min = SC8585_FSW_MIN;
-			cp->fsw_cfg.max = SC8585_FSW_MAX;
-			cp->fsw_cfg.step = SC8585_FSW_STEP;
-		} else {
-			cp->fsw_cfg.min = SC8581_FSW_MIN;
-			cp->fsw_cfg.max = SC8581_FSW_MAX;
-			cp->fsw_cfg.step = SC8581_FSW_STEP;
-		}
-
-		switch (cp->cp_role) {
-		case SC8581_MASTER:
-			sc8581_set_fsw(cp, CP_DEFAULT_FSW);
+	for (attempt = 0; attempt < ERROR_RECOVERY_COUNT; attempt++) {
+		ret = sc8581_configure_device(cp);
+		if (!ret)
 			break;
-		case SC8581_SLAVE:
-			sc8581_set_fsw(cp, CP_DEFAULT_FSW);
-			break;
-		default:
-			break;
-		}
-		cp_write_byte(cp->client, SC8581_REG_42,
-			      0x82); // pengwanglin@xiaomi.com: enable resonance
-
-		if (ret < 0) {
-			retry_cnt++;
-		} else {
-			mca_log_err("%s success to init CP device\n",
-				    cp->log_tag);
-			break;
-		}
 	}
-
 	return ret;
 }
 
@@ -2295,7 +2358,8 @@ static void sc8581_irq_handler(struct work_struct *work)
 	if (!bq->i2c_is_working)
 		return;
 
-	sc8581_get_int_stat(bq, VUSB_PRESENT_STAT, &usb_present);
+	if (sc8581_get_int_stat(bq, VUSB_PRESENT_STAT, &usb_present))
+		return;
 	if (usb_present != last_usb_present) {
 		if (usb_present)
 			mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
@@ -2392,13 +2456,13 @@ static int sc8581_register_irq(struct sc8581_device *bq)
 	if (ret < 0) {
 		mca_log_info(" %s failed to master request gpio\n",
 			     bq->log_tag);
-		return -1;
+		return ret;
 	}
 
 	bq->irq = gpio_to_irq(bq->irq_gpio);
-	if (bq->irq_gpio < 0) {
+	if (bq->irq < 0) {
 		mca_log_info("%s failed to master get gpio_irq\n", bq->log_tag);
-		return -1;
+		return bq->irq;
 	}
 
 	ret = request_irq(bq->irq, sc8581_int_isr,
@@ -2406,10 +2470,10 @@ static int sc8581_register_irq(struct sc8581_device *bq)
 			  dev_name(bq->dev), bq);
 	if (ret < 0) {
 		mca_log_info("%s failed to master request irq\n", bq->log_tag);
-		return -1;
+		return ret;
 	}
 
-	enable_irq_wake(bq->irq);
+	bq->irq_wake_enabled = !enable_irq_wake(bq->irq);
 
 	return 0;
 }
@@ -2529,9 +2593,19 @@ static int sc8581_probe(struct i2c_client *client,
 	}
 
 	ret = sc8581_init_gpio(bq);
+	if (ret)
+		return ret;
 	ret = cp_charge_detect_device(bq);
 	if (ret) {
 		mca_log_err("%s failed to detect device\n", bq->log_tag);
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_IIC_ERROR, NULL);
+		return ret;
+	}
+
+	ret = sc8581_init_device(bq);
+	if (ret) {
+		mca_log_err("%s failed to init sc8581\n", bq->log_tag);
 		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
 				       MCA_EVENT_CP_IIC_ERROR, NULL);
 		return ret;
@@ -2544,18 +2618,10 @@ static int sc8581_probe(struct i2c_client *client,
 		return ret;
 	}
 
-	ret = sc8581_init_device(bq);
-	if (ret) {
-		mca_log_err("%s failed to init sc8581\n", bq->log_tag);
-		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
-				       MCA_EVENT_CP_IIC_ERROR, NULL);
-		return ret;
-	}
-
-	schedule_delayed_work(&bq->irq_handle_work, 0);
 	bq->chip_ok = true;
 	bq->ovpgate_en = true;
 	bq->i2c_is_working = true;
+	schedule_delayed_work(&bq->irq_handle_work, 0);
 #ifdef CONFIG_DEBUG_FS
 	reg_info.address = SC8581_REG_00;
 	reg_info.count = 1;
@@ -2621,6 +2687,12 @@ static void sc8581_remove(struct i2c_client *client)
 	struct sc8581_device *bq = i2c_get_clientdata(client);
 	int ret = 0;
 
+	if (bq->irq_wake_enabled)
+		disable_irq_wake(bq->irq);
+	free_irq(bq->irq, bq);
+	cancel_delayed_work_sync(&bq->irq_handle_work);
+	device_init_wakeup(bq->dev, false);
+	mca_debugfs_remove_groups(bq);
 	mca_log_charge_log_unregister(bq->cp_role == SC8581_SLAVE ?
 		MCA_CHARGE_LOG_ID_CP_SLAVE_IC : MCA_CHARGE_LOG_ID_CP_MASTER_IC, bq);
 

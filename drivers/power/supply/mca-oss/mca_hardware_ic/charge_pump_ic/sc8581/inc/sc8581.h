@@ -133,6 +133,7 @@ struct sc8581_device {
 	struct delayed_work irq_handle_work;
 	int irq_gpio;
 	int irq;
+	bool irq_wake_enabled;
 	int nlpm_gpio;
 	bool ovpgate_en;
 	bool i2c_is_working;

@@ -172,10 +172,8 @@ static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 {
 	int ret = 0;
-	int i;
-	char tmp[1024];
 	struct i2c_msg msgs[2];
-	int cnt = 0, retry_cnt = 1;
+	int retry_cnt = 1;
 
 	/* write reg addr */
 	msgs[0].addr = client->addr;
@@ -192,21 +190,12 @@ static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	/* i2c_transfer may retry by itself or not. We should do it again*/
 	while(retry_cnt <= FG_I2C_RETRY_CNT ) {
 		ret = i2c_transfer(client->adapter, msgs, 2);
-		if (ret < 0) {
-			mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
-
-			/* print block data */
-			cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
-			for(i = 0; i < len; i++) {
-				cnt = scnprintf(tmp + cnt, sizeof(tmp), "0x%02X ", buf[i]);
-			}
-			scnprintf(tmp + cnt, sizeof(tmp), "\n");
-			mca_log_err("%s", tmp);
-			usleep_range(4000, 4100);
-			retry_cnt++;
-		} else {
+		if (ret == ARRAY_SIZE(msgs))
 			return ret;
-		}
+		if (ret >= 0)
+			ret = -EIO;
+		usleep_range(4000, 4100);
+		retry_cnt++;
 	}
 
 	mca_log_err("i2c read block reg 0x%02X faild, ret:%d, cnt max:%d\n", reg, ret, FG_I2C_RETRY_CNT);
@@ -217,9 +206,6 @@ static int __fg_read_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 {
 	int ret = 0;
-	int i = 0;
-	int cnt = 0;
-	char tmp[1024];
 	struct i2c_msg msgs[1];
 	int retry_cnt = 1;
 	char *wbuf = NULL;
@@ -241,21 +227,12 @@ static int __fg_write_block(struct i2c_client *client, u8 reg, u8 *buf, u8 len)
 	/* i2c_transfer may retry by itself or not. We should do it again*/
 	while(retry_cnt <= FG_I2C_RETRY_CNT ) {
 		ret = i2c_transfer(client->adapter, msgs, 1);
-		if(ret < 0) {
-			mca_log_err("i2c write block reg 0x%02X faild, ret:%d, cnt:%d\n", reg, ret, retry_cnt);
-
-			/* print block data */
-			cnt = scnprintf(tmp, sizeof(tmp), "block data: ");
-			for(i = 0; i < len + 1; i++) {
-				cnt = scnprintf(tmp + cnt, sizeof(tmp), "0x%02X ", wbuf[i]);
-			}
-			scnprintf(tmp + cnt, sizeof(tmp),"\n");
-			mca_log_err("%s", tmp);
-			usleep_range(4000, 4100);
-			retry_cnt++;
-		} else {
+		if (ret == ARRAY_SIZE(msgs))
 			goto out;
-		}
+		if (ret >= 0)
+			ret = -EIO;
+		usleep_range(4000, 4100);
+		retry_cnt++;
 	}
 
 	mca_log_err("i2c write block reg 0x%02X faild, ret:%d, cnt max:%d\n", reg, ret, FG_I2C_RETRY_CNT);
@@ -420,7 +397,7 @@ static int fg_read_block(struct bq_fg_chip *bq, u8 reg, u8 *buf, u8 len)
 	return ret;
 }
 
-static u8 checksum(u8 *data, u8 len)
+static u8 checksum(const u8 *data, u8 len)
 {
 	u8 i;
 	u16 sum = 0;
@@ -464,46 +441,37 @@ static int fg_write_read_block(struct bq_fg_chip *bq, u8 reg, u8 *data, u8 len, 
 	return ret;
 }
 
+static int fg_mac_unpack(const u8 *frame, u8 *buf, u8 len)
+{
+	u8 frame_len = frame[REG_BLOCK_LENGTH + 3];
+
+	if (!buf || len > REG_BLOCK_LENGTH)
+		return -EINVAL;
+	if (frame_len < 4 || frame_len > REG_BLOCK_LENGTH + 4)
+		return -EIO;
+	if (checksum(frame, frame_len - 2) != frame[REG_BLOCK_LENGTH + 2])
+		return -EIO;
+
+	memcpy(buf, frame + 2, len);
+	return 0;
+}
+
 static int fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf, u8 len)
 {
-	int ret = 0;
-	u8 cksum_calc, cksum;
-	u8 t_buf[40];
-	u8 t_len;
-	int i;
-
-	t_buf[0] = (u8)cmd;
-	t_buf[1] = (u8)(cmd >> 8);
+	u8 frame[REG_BLOCK_LENGTH + 4] = { (u8)cmd, (u8)(cmd >> 8) };
+	int ret;
 
 	mutex_lock(&bq->data_lock);
 	mutex_lock(&bq->i2c_rw_lock);
-	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, 2, 36);
+	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC],
+				  frame, 2, sizeof(frame));
 	mutex_unlock(&bq->i2c_rw_lock);
+	if (ret >= 0) {
+		int err = fg_mac_unpack(frame, buf, len);
 
-	if (ret < 0)
-		goto out;
-
-	cksum = t_buf[34];
-	t_len = t_buf[35];
-
-	if (t_len > 42) {
-		mca_log_err("cksum:%d, t_len err:%d.\n", cksum, t_len);
-		t_len = 42;
-	} else if (t_len < 2) {
-		mca_log_err("cksum:%d, t_len err:%d.\n", cksum, t_len);
-		t_len = 2;
+		if (err)
+			ret = err;
 	}
-
-	cksum_calc = checksum(t_buf, t_len - 2);
-	if (cksum_calc != cksum) {
-		ret = -EIO;
-		goto out;
-	}
-
-	for (i = 0; i < len; i++)
-		buf[i] = t_buf[i+2];
-
-out:
 	mutex_unlock(&bq->data_lock);
 	return ret;
 }
@@ -1150,7 +1118,7 @@ static int fg_read_max_cell_volt(struct bq_fg_chip *bq, int *max_volt)
 		return ret;
 	}
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_QMAX_CYCLECOUNT, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_QMAX_CYCLECOUNT, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1776,7 +1744,7 @@ static int fg_get_calibration_ffc_iterm(struct bq_fg_chip *bq, int *iterm)
 	int ret = 0;
 	u8 t_buf[BATTERY_RANDOM_LEN] = {0};
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1805,7 +1773,7 @@ static int fg_get_calibration_charge_energy(struct bq_fg_chip *bq, int *charge_e
 	int ret = 0;
 	u8 t_buf[BATTERY_RANDOM_LEN] = {0};
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_2, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_2, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -1834,7 +1802,7 @@ static int fg_get_real_supplement_energy(struct bq_fg_chip *bq, int *supplement_
 	int ret = 0;
 	u8 t_buf[BATTERY_RANDOM_LEN] = {0};
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_4, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_CALIBRATION_INFO_4, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2855,7 +2823,7 @@ static int fg_read_tsim(struct bq_fg_chip *bq, u32 *tsim)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2872,7 +2840,7 @@ static int fg_read_tambient(struct bq_fg_chip *bq, u32 *tambient)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2889,7 +2857,7 @@ static int fg_read_tremq(struct bq_fg_chip *bq, u32 *tremq)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -2902,7 +2870,7 @@ static int fg_read_tfullchgq(struct bq_fg_chip *bq, u32 *tfullchgq)
 	int ret;
 	u8 t_buf[BLOCK_LENGTH_MAX] = { 0 };
 
-	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, 36);
+	ret = fg_mac_read_block(bq, FG_MAC_CMD_ITSTATUS1, t_buf, REG_BLOCK_LENGTH);
 	if (ret < 0)
 		return ret;
 
@@ -3284,7 +3252,7 @@ static int fg_get_temp_min(struct bq_fg_chip *bq, int *value)
 		*value = t_buf[17];
 		break;
 	default:
-		ret = fg_mac_read_block(bq, FG_MAC_CMD_LIFETIME1, t_buf, 36);
+		ret = fg_mac_read_block(bq, FG_MAC_CMD_LIFETIME1, t_buf, REG_BLOCK_LENGTH);
 		if (ret < 0)
 			return ret;
 
@@ -3610,7 +3578,7 @@ static const char *fg_get_device_name(struct bq_fg_chip *bq)
 	// O2@BP54#    XM34@BMX0#
 	memset(bq->device_name, 0, sizeof(bq->device_name));
 	memcpy(bq->device_name, data, 5);
-	mca_log_info("0x004A: %s, model_name: %s, hwid: %u\n", data,
+	mca_log_info("0x004A: %.8s, model_name: %s, hwid: %u\n", data,
 		     bq->device_name, hwid ? hwid->hwid_value : 0);
 
 	return bq->device_name;
@@ -4401,15 +4369,14 @@ static int __fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf,
 					u8 len)
 {
 	int ret;
-	u8 cksum_calc, cksum;
-	u8 t_buf[40];
-	u8 t_len;
+	u8 t_buf[REG_BLOCK_LENGTH + 4];
+	int err;
 	int i;
 
 	t_buf[0] = (u8)cmd;
 	t_buf[1] = (u8)(cmd >> 8);
 
-	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, 2, 36);
+	ret = fg_write_read_block(bq, bq->regs[BQ_FG_REG_ALT_MAC], t_buf, 2, sizeof(t_buf));
 	mutex_unlock(&bq->i2c_rw_lock);
 	if (ret < 0)
 		return ret;
@@ -4423,21 +4390,8 @@ static int __fg_mac_read_block(struct bq_fg_chip *bq, u16 cmd, u8 *buf,
 		mca_log_debug("mac 0x%04x read: %s\n", cmd, strbuf);
 	}
 
-	cksum = t_buf[34];
-	t_len = t_buf[35];
-	if (t_len > 42)
-		t_len = 42;
-	else if (t_len < 2)
-		t_len = 2;
-
-	cksum_calc = checksum(t_buf, t_len - 2);
-	if (cksum_calc != cksum)
-		return -EIO;
-
-	for (i = 0; i < len; i++)
-		buf[i] = t_buf[i + 2];
-
-	return ret;
+	err = fg_mac_unpack(t_buf, buf, len);
+	return err ? err : ret;
 }
 
 static int
@@ -5515,6 +5469,8 @@ static ssize_t fg_sysfs_show(struct device *dev,
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		fg_sysfs_field_tbl, FG_SYSFS_ATTRS_SIZE);
+	if (!info)
+		return -ENODEV;
 	if (!attr_info)
 		return -1;
 
@@ -5961,6 +5917,19 @@ static ssize_t fg_sysfs_show(struct device *dev,
 	return count;
 }
 
+static int fg_set_fake_device_name(struct bq_fg_chip *bq, const char *buf, size_t count)
+{
+	size_t len = count;
+
+	if (len && buf[len - 1] == '\n')
+		len--;
+	if (len >= sizeof(bq->fake_device_name))
+		return -E2BIG;
+	memcpy(bq->fake_device_name, buf, len);
+	bq->fake_device_name[len] = '\0';
+	return 0;
+}
+
 static ssize_t fg_sysfs_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
@@ -5970,10 +5939,25 @@ static ssize_t fg_sysfs_store(struct device *dev,
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 		fg_sysfs_field_tbl, FG_SYSFS_ATTRS_SIZE);
+	if (!info)
+		return -ENODEV;
 	if (!attr_info)
 		return -1;
 
-	(void)kstrtoint(buf, 10, &val);
+	switch (attr_info->sysfs_attr_name) {
+	case FG_IC_PROP_SEAL:
+	case FG_IC_PROP_CYCLE:
+	case FG_IC_PROP_COUNT_LEVEL1:
+	case FG_IC_PROP_COUNT_LEVEL2:
+	case FG_IC_PROP_COUNT_LEVEL3:
+	case FG_IC_PROP_COUNT_LOWTEMP:
+	case FG_IC_PROP_MONITOR_ISC:
+		if (kstrtoint(buf, 10, &val))
+			return -EINVAL;
+		break;
+	default:
+		break;
+	}
 
 	switch (attr_info->sysfs_attr_name) {
 	case FG_IC_PROP_SEAL:
@@ -5997,7 +5981,8 @@ static ssize_t fg_sysfs_store(struct device *dev,
 		info->count_lowtemp = val;
 		break;
 	case FG_IC_PROP_DEVICE_NAME:
-		strscpy(info->fake_device_name, buf, count + 1);
+		if (fg_set_fake_device_name(info, buf, count))
+			return -E2BIG;
 		break;
 	case FG_IC_PROP_MONITOR_ISC:
 		fg_set_isc_alert_level(info, val);
@@ -6321,7 +6306,8 @@ static int bq_fg_probe(struct i2c_client *client, const struct i2c_device_id *id
 	ret = platform_fg_ic_ops_register(bq->dev_role, bq, &g_bq_fg_ops);
 	if (ret) {
 		mca_log_err("reg ops fail, role = %u\n", bq->dev_role);
-		goto out;
+		device_init_wakeup(bq->dev, false);
+		return ret;
 	}
 
 	mca_log_err("FuelGaugw probe successfully, role = %u\n", bq->dev_role);
@@ -6377,9 +6363,11 @@ static void bq_fg_remove(struct i2c_client *client)
 {
 	struct bq_fg_chip *bq = i2c_get_clientdata(client);
 
+	platform_fg_ic_ops_unregister(bq->dev_role, bq, &g_bq_fg_ops);
 	mca_log_charge_log_unregister(bq->dev_role == FG_MASTER ?
 		MCA_CHARGE_LOG_ID_FG_MASTER_IC : MCA_CHARGE_LOG_ID_FG_SLAVE_IC, bq);
 	fg_sysfs_remove_group(bq->sysfs_dev);
+	device_init_wakeup(bq->dev, false);
 	mutex_destroy(&bq->data_lock);
 	mutex_destroy(&bq->i2c_rw_lock);
 }

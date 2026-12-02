@@ -145,6 +145,7 @@ int mca_battery_shutdown_parse_dt(void *data)
 	const char *tmp_string = NULL;
 	struct mca_battery_shutdown_temp_para_info *temp_info;
 	const struct mca_hwid *hwid = mca_get_hwid_info();
+	char dev_name_buf[MCA_FG_NAME_SIZE];
 	const char *dev_name = NULL;
 	bool is_gl_unit, use_cc_gl, use_dod_gl, notsupport_dod_gl;
 	int retry;
@@ -170,7 +171,8 @@ int mca_battery_shutdown_parse_dt(void *data)
 		of_property_read_bool(node, "notsupport-dod-vcutoff-global");
 
 	for (retry = 1; retry <= BATT_SHUTDOWN_NAME_RETRY; retry++) {
-		(void)platform_fg_ops_get_device_name(FG_IC_MASTER, &dev_name);
+		dev_name = platform_fg_ops_copy_device_name(FG_IC_MASTER,
+			dev_name_buf, sizeof(dev_name_buf));
 		msleep(BATT_SHUTDOWN_NAME_RETRY_MS);
 		mca_log_err("retry get device name:%d\n", retry);
 		if (dev_name)

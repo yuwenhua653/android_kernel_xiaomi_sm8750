@@ -27,6 +27,7 @@
 #include <linux/uaccess.h>
 #include <linux/of_gpio.h>
 #include <linux/leds.h>
+#include <linux/math64.h>
 #include "leds-aw21024.h"
 #include "leds-aw21024-reg.h"
 
@@ -108,14 +109,15 @@ static int aw21024_i2c_write_bits(struct aw21024 *aw21024,
 				unsigned char reg_addr, unsigned int mask,
 				unsigned char reg_data)
 {
-	unsigned char reg_val = 0;
+	unsigned char reg_val;
+	int ret;
 
-	aw21024_i2c_read(aw21024, reg_addr, &reg_val);
+	ret = aw21024_i2c_read(aw21024, reg_addr, &reg_val);
+	if (ret < 0)
+		return ret;
 	reg_val &= mask;
 	reg_val |= (reg_data & (~mask));
-	aw21024_i2c_write(aw21024, reg_addr, reg_val);
-
-	return 0;
+	return aw21024_i2c_write(aw21024, reg_addr, reg_val);
 }
 
 /*****************************************************
@@ -145,138 +147,36 @@ static int aw21024_cfg_update_array(struct aw21024 *aw21024)
  * aw21024 led init
  *
  *****************************************************/
-static int aw21024_current_conversion(struct aw21024 *aw21024, unsigned int current_data)
+static u8 aw21024_scale_brightness(unsigned int level, unsigned int maximum)
 {
-	if (aw21024->cdev.max_brightness == 255) {
-		aw21024->conversion_led_current = current_data;
-	} else if (aw21024->cdev.max_brightness == 1023) {
-		if ((current_data >= 1) && (current_data <= 4)) {
-			aw21024->conversion_led_current = 1;
-		} else {
-			aw21024->conversion_led_current = (current_data * 255)
-						/ aw21024->cdev.max_brightness;
-		}
-	} else {
-		if ((current_data >= 1) && (current_data <= 8)) {
-			aw21024->conversion_led_current = 1;
-		} else {
-			aw21024->conversion_led_current = (current_data * 255)
-						/ aw21024->cdev.max_brightness;
-		}
-	}
-	return 0;
+	level = min(level, maximum);
+	if (!level || maximum == 255)
+		return level;
+	if (level <= (maximum == 1023 ? 4U : 8U))
+		return 1;
+	return (u8)div_u64((u64)level * 255, maximum);
 }
 
-static int aw21024_brightness_conversion(struct aw21024 *aw21024, unsigned int brightness_data)
+static int aw21024_chip_enable(struct aw21024 *aw21024, bool enable)
 {
-	if (aw21024->cdev.max_brightness == 255) {
-		aw21024->cdev.brightness = brightness_data;
-	} else if (aw21024->cdev.max_brightness == 1023) {
-		if ((brightness_data >= 1) && (brightness_data <= 4)) {
-			aw21024->cdev.brightness = 1;
-		} else {
-			aw21024->cdev.brightness = (brightness_data * 255)
-						/ aw21024->cdev.max_brightness;
-		}
-	} else {
-		if ((brightness_data >= 1) && (brightness_data <= 8)) {
-			aw21024->cdev.brightness = 1;
-		} else {
-			aw21024->cdev.brightness = (brightness_data * 255)
-						/ aw21024->cdev.max_brightness;
-		}
-	}
-	return 0;
-}
-
-static int aw21024_chip_enable(struct aw21024 *aw21024, bool flag)
-{
-	if (flag) {
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CHIP_EN_CLOSE_MASK,
-				       AW21024_BIT_CHIP_EN);
-	} else {
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CHIP_EN_CLOSE_MASK,
-				       AW21024_BIT_CHIP_CLOSE);
-	}
-	return 0;
+	return aw21024_i2c_write_bits(aw21024, AW21024_REG_GCR,
+				      AW21024_BIT_CHIP_EN_CLOSE_MASK,
+				      enable ? AW21024_BIT_CHIP_EN : AW21024_BIT_CHIP_CLOSE);
 }
 
 static int aw21024_pwm_set(struct aw21024 *aw21024, unsigned int mode)
 {
-	switch (mode) {
-	case AW21024_CLKPRQ_16MH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_16MH);
-		break;
-	case AW21024_CLKPRQ_8MH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_8MH);
-		break;
-	case AW21024_CLKPRQ_1MH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_1MH);
-		break;
-	case AW21024_CLKPRQ_512KH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_512KH);
-		break;
-	case AW21024_CLKPRQ_256KH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_256KH);
-		break;
-	case AW21024_CLKPRQ_125KH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_125KH);
-		break;
-	case AW21024_CLKPRQ_62KH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_62KH);
-		break;
-	case AW21024_CLKPRQ_31KH:
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_CLKPRQ_MASK,
-				       AW21024_BIT_CLKPRQ_31KH);
-		break;
-	default:
-		break;
-	}
-	return 0;
+	if (mode > AW21024_CLKPRQ_31KH)
+		return -EINVAL;
+	return aw21024_i2c_write_bits(aw21024, AW21024_REG_GCR,
+				      AW21024_BIT_CLKPRQ_MASK, mode << 4);
 }
 
-static int aw21024_apse_set(struct aw21024 *aw21024, bool mode)
+static int aw21024_apse_set(struct aw21024 *aw21024, bool enable)
 {
-	if (mode) {
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_APSE_MASK,
-				       AW21024_BIT_APSE_ENABLE);
-	} else {
-		aw21024_i2c_write_bits(aw21024,
-				       AW21024_REG_GCR,
-				       AW21024_BIT_APSE_MASK,
-				       AW21024_BIT_APSE_DISABLE);
-	}
-
-	return 0;
+	return aw21024_i2c_write_bits(aw21024, AW21024_REG_GCR,
+				      AW21024_BIT_APSE_MASK,
+				      enable ? AW21024_BIT_APSE_ENABLE : AW21024_BIT_APSE_DISABLE);
 }
 
 static int aw21024_br_update(struct aw21024 *aw21024)
@@ -287,19 +187,22 @@ static int aw21024_br_update(struct aw21024 *aw21024)
 
 static int aw21024_led_init(struct aw21024 *aw21024)
 {
-	aw21024_chip_enable(aw21024, true);
-	usleep_range(200, 300);
-	aw21024_pwm_set(aw21024, aw21024->clk_pwm);
-	aw21024_apse_set(aw21024, aw21024->apse_mode);
-	/*pr_info("before aw21024_current_conversion aw21024->dts_led_current is %d\n",
-						aw21024->dts_led_current);*/
-	aw21024_current_conversion(aw21024, aw21024->dts_led_current);
-	/*pr_info("after aw21024_current_conversion aw21024->conversion_led_current is %d\n",
-					aw21024->conversion_led_current);*/
-	aw21024_i2c_write(aw21024, AW21024_REG_GCCR,
-				aw21024->conversion_led_current);
+	int ret;
 
-	return 0;
+	ret = aw21024_chip_enable(aw21024, true);
+	if (ret < 0)
+		return ret;
+	usleep_range(200, 300);
+	ret = aw21024_pwm_set(aw21024, aw21024->clk_pwm);
+	if (ret < 0)
+		return ret;
+	ret = aw21024_apse_set(aw21024, aw21024->apse_mode);
+	if (ret < 0)
+		return ret;
+	aw21024->conversion_led_current = aw21024_scale_brightness(
+		aw21024->dts_led_current, aw21024->cdev.max_brightness);
+	return aw21024_i2c_write(aw21024, AW21024_REG_GCCR,
+				 aw21024->conversion_led_current);
 }
 
 /*****************************************************
@@ -307,9 +210,9 @@ static int aw21024_led_init(struct aw21024 *aw21024)
  * aw21024 led hw reset
  *
  *****************************************************/
-static int aw21024_hw_reset(struct aw21024 *aw21024)
+static void aw21024_reset_gpio(struct aw21024 *aw21024)
 {
-	if (aw21024 && gpio_is_valid(aw21024->reset_gpio)) {
+	if (gpio_is_valid(aw21024->reset_gpio)) {
 		gpio_set_value_cansleep(aw21024->reset_gpio, 0);
 		usleep_range(2000, 4000);
 		gpio_set_value_cansleep(aw21024->reset_gpio, 1);
@@ -317,13 +220,11 @@ static int aw21024_hw_reset(struct aw21024 *aw21024)
 	} else {
 		dev_err(aw21024->dev, "%s:  failed\n", __func__);
 	}
-	aw21024_led_init(aw21024);
-	return 0;
 }
 
 static int aw21024_hw_off(struct aw21024 *aw21024)
 {
-	if (aw21024 && gpio_is_valid(aw21024->reset_gpio)) {
+	if (gpio_is_valid(aw21024->reset_gpio)) {
 		gpio_set_value_cansleep(aw21024->reset_gpio, 0);
 		usleep_range(200, 400);
 	} else {
@@ -337,36 +238,13 @@ static int aw21024_hw_off(struct aw21024 *aw21024)
  * aw21024 led brightness
  *
  *****************************************************/
-static void aw21024_brightness_work(struct work_struct *work)
-{
-	struct aw21024 *aw21024 = container_of(work, struct aw21024, brightness_work);
-
-	if (aw21024->cdev.brightness > 0) {
-		pr_info("aw21024->cdev.brightness high 0\n");
-		if (aw21024->cdev.brightness > aw21024->cdev.max_brightness)
-			aw21024->cdev.brightness = aw21024->cdev.max_brightness;
-
-		pr_info("before aw21024_brightness_conversion aw21024->cdev.brightness is %d\n",
-						aw21024->cdev.brightness);
-		aw21024_brightness_conversion(aw21024,
-						aw21024->cdev.brightness);
-		pr_info("after aw21024_brightness_conversion aw21024->cdev.brightness is %d\n",
-						aw21024->cdev.brightness);
-		aw21024_i2c_write(aw21024, AW21024_REG_GCCR,
-						aw21024->cdev.brightness);
-	} else {
-		pr_info("aw21024->cdev.brightness low 0\n");
-		aw21024_i2c_write(aw21024, AW21024_REG_GCCR, 0);
-	}
-}
-
-static void aw21024_set_brightness(struct led_classdev *cdev, enum led_brightness brightness)
+static int aw21024_set_brightness(struct led_classdev *cdev,
+				  enum led_brightness brightness)
 {
 	struct aw21024 *aw21024 = container_of(cdev, struct aw21024, cdev);
 
-	aw21024->cdev.brightness = brightness;
-
-	schedule_work(&aw21024->brightness_work);
+	return aw21024_i2c_write(aw21024, AW21024_REG_GCCR,
+				 aw21024_scale_brightness(brightness, cdev->max_brightness));
 }
 
 /*****************************************************
@@ -381,8 +259,7 @@ static int aw21024_read_chip_id(struct aw21024 *aw21024)
 	unsigned char reg_val = 0;
 
 	/* hardware reset */
-	aw21024_hw_reset(aw21024);
-	aw21024_breath_leds_on[GCCR_VAL_INDEX] = aw21024->conversion_led_current;
+	aw21024_reset_gpio(aw21024);
 	usleep_range(200, 400);
 
 	while (cnt++ < AW_READ_CHIPID_RETRIES) {
@@ -467,10 +344,14 @@ hwen_store(struct device *dev, struct device_attribute *attr, const char *buf, s
 	rc = kstrtouint(buf, 0, &val);
 	if (rc < 0)
 		return rc;
-	if (val == 1)
-		aw21024_hw_reset(aw21024);
-	else
+	if (val == 1) {
+		aw21024_reset_gpio(aw21024);
+		rc = aw21024_led_init(aw21024);
+		if (rc < 0)
+			return rc;
+	} else {
 		aw21024_hw_off(aw21024);
+	}
 
 	return count;
 }
@@ -623,6 +504,8 @@ static int aw21024_parse_dts(struct device *dev, struct aw21024 *aw21024, struct
 	int ret = 0;
 
 	aw21024->reset_gpio = of_get_named_gpio(np, "reset-gpio", 0);
+	if (aw21024->reset_gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 
 	ret = of_property_read_u32(np, "clk_pwm", &aw21024->clk_pwm);
 	if (ret) {
@@ -660,7 +543,7 @@ static int aw21024_parse_dts(struct device *dev, struct aw21024 *aw21024, struct
 			aw21024->cdev.max_brightness);
 	}
 
-	return 0;
+	return aw21024->cdev.max_brightness ? 0 : -EINVAL;
 }
 
 /******************************************************
@@ -697,7 +580,7 @@ static int aw21024_i2c_probe(struct i2c_client *i2c)
 			goto err_parse_dts;
 		}
 	} else {
-		aw21024->reset_gpio = -1;
+		return -EINVAL;
 	}
 
 	if (gpio_is_valid(aw21024->reset_gpio)) {
@@ -722,9 +605,13 @@ static int aw21024_i2c_probe(struct i2c_client *i2c)
 		goto err_id;
 	}
 
+	ret = aw21024_led_init(aw21024);
+	if (ret < 0)
+		return ret;
+	aw21024_breath_leds_on[GCCR_VAL_INDEX] = aw21024->conversion_led_current;
+
 	aw21024->cdev.name = "aw21024_led";
-	INIT_WORK(&aw21024->brightness_work, aw21024_brightness_work);
-	aw21024->cdev.brightness_set = aw21024_set_brightness;
+	aw21024->cdev.brightness_set_blocking = aw21024_set_brightness;
 	ret = led_classdev_register(aw21024->dev, &aw21024->cdev);
 	if (ret) {
 		dev_err(aw21024->dev, "unable to register led ret=%d\n", ret);

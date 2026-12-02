@@ -4032,9 +4032,11 @@ error:
 static const char *
 mca_quick_charge_check_model_name(const char *cell_name)
 {
+	char dev_name_buf[MCA_FG_NAME_SIZE];
 	const char *dev_name = NULL;
 
-	(void)platform_fg_ops_get_device_name(FG_IC_MASTER, &dev_name);
+	dev_name = platform_fg_ops_copy_device_name(FG_IC_MASTER,
+		dev_name_buf, sizeof(dev_name_buf));
 	if (!dev_name) {
 		mca_log_err("get device name  fail\n");
 		return cell_name;
@@ -4058,7 +4060,9 @@ static int mca_quick_charge_parse_batt_info(struct mca_quick_charge_info *info,
 	int array_len, row, col, i;
 	int batt_role = 0;
 	const char *tmp_string = NULL;
+	char main_cell_name_buf[MCA_FG_NAME_SIZE];
 	const char *main_cell_name = NULL;
+	char slave_cell_name_buf[MCA_FG_NAME_SIZE];
 	const char *slave_cell_name = NULL;
 	const struct mca_hwid *hwid = mca_get_hwid_info();
 	char *battpara[] = { "batt_para", "base_flip_para" };
@@ -4081,15 +4085,16 @@ static int mca_quick_charge_parse_batt_info(struct mca_quick_charge_info *info,
 		return -1;
 	}
 
-	(void)platform_fg_ops_get_batt_cell_info(FG_IC_MASTER, &main_cell_name);
+	main_cell_name = platform_fg_ops_copy_cell_name(FG_IC_MASTER,
+		main_cell_name_buf, sizeof(main_cell_name_buf));
 	if (!main_cell_name) {
 		mca_log_err("get main cell name fail\n");
 		return -EINVAL;
 	}
 	main_cell_name = mca_quick_charge_check_model_name(main_cell_name);
 	if (info->batt_type > MCA_BATTERY_TYPE_SINGLE_NUM_MAX) {
-		(void)platform_fg_ops_get_batt_cell_info(FG_IC_SLAVE,
-							 &slave_cell_name);
+		slave_cell_name = platform_fg_ops_copy_cell_name(FG_IC_SLAVE,
+			slave_cell_name_buf, sizeof(slave_cell_name_buf));
 		if (!slave_cell_name) {
 			mca_log_err("get slave cell name fail\n");
 			return -EINVAL;

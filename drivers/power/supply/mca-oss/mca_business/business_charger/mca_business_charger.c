@@ -2107,6 +2107,7 @@ reg_notify_fail2:
 
 static int business_charger_remove(struct platform_device *pdev)
 {
+	mca_debugfs_remove_groups(platform_get_drvdata(pdev));
 	mca_log_charge_log_unregister(MCA_CHARGE_LOG_ID_BUSINESS_CHG,
 				      platform_get_drvdata(pdev));
 	business_charger_sysfs_remove_group(&pdev->dev);

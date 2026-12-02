@@ -483,6 +483,8 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 	struct mca_sysfs_attr_info *attr_info;
 	struct mca_thermal_info *info = dev_get_drvdata(dev);
 	const char *sic_sellect;
+	char cell_buf[MCA_FG_NAME_SIZE];
+	const char *cell_name;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 					  mca_charger_thermal_sysfs_field_tbl,
@@ -490,18 +492,15 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 	if (!attr_info || !info)
 		return -1;
 
-	if (!info->batt_cell_name) {
-		platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,
-						   &info->batt_cell_name);
-		mca_log_info("batt_cell_name: %s\n", info->batt_cell_name);
-	}
+	cell_name = platform_fg_ops_copy_cell_name(FG_IC_MASTER, cell_buf,
+						   sizeof(cell_buf));
 
 	switch (attr_info->sysfs_attr_name) {
 	case MCA_THERMAL_WIRED_CHG_CURR:
 		sic_sellect = info->wired_sic_select[0];
 		if (info->wired_sic_count > 0 && sic_sellect &&
-		    info->batt_cell_name &&
-		    strncmp(sic_sellect, info->batt_cell_name,
+		    cell_name &&
+		    strncmp(sic_sellect, cell_name,
 			    strlen(sic_sellect)) != 0)
 			break;
 
@@ -520,8 +519,8 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 		// Use WIRED_CHG_CURR as default if batt_cell_name is NULL
 		sic_sellect = info->wired_sic_select[1];
 		if (info->wired_sic_count <= 1 || !sic_sellect ||
-		    !info->batt_cell_name ||
-		    strncmp(sic_sellect, info->batt_cell_name,
+		    !cell_name ||
+		    strncmp(sic_sellect, cell_name,
 			    strlen(sic_sellect)) != 0)
 			break;
 
