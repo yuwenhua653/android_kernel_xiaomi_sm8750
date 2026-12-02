@@ -211,16 +211,14 @@ struct mca_quick_charge_volt_para {
 
 /* volt step para */
 #define VSTEP_PARA_MAX_GROUP 16
-enum mca_quick_charge_volt_step_para_ele {
-	MCA_QUICK_CHG_VOLT_RATIO = 0,
-	MCA_QUICK_CHG_CURRENT,
-	MCA_QUICK_CHG_VSTEP_RATIO,
-	MCA_QUICK_CHG_VSTEP_PARA_MAX,
-};
+#define VSTEP_LEGACY_COLUMNS 3
+#define VSTEP_CYCLE_COLUMNS 5
 
 struct mca_quick_charge_volt_step_para {
 	int volt_ratio;
+	int cycle_count;
 	int cur_gap;
+	int vbat_gap;
 	int vstep_ratio;
 };
 
@@ -524,6 +522,10 @@ struct mca_quick_charge_info {
 	bool taper_done_no_retry;
 	bool pd_switch_to_pmic;
 	struct mca_quick_charge_volt_step_para vstep_para[VSTEP_PARA_MAX_GROUP];
+	bool vstep_cycle_profile;
+	bool anti_overvoltage_strategy;
+	u32 drop_fv_cycle;
+	u32 drop_fv_value;
 	struct mca_quick_charge_batt_para_info batt_para[FG_IC_MAX];
 	struct mca_quick_charge_batt_para_info base_flip_para[FG_SITE_MAX];
 	struct mca_quick_charge_vfc_para vfc_para;

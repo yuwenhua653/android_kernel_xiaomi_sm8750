@@ -2244,40 +2244,49 @@ mca_quick_charge_check_charge_done(struct mca_quick_charge_info *info)
 	}
 }
 
-static int mca_quick_charge_get_vstep(int cur_cap,
-				      struct mca_quick_charge_info *info)
+static int mca_quick_charge_get_vstep(struct mca_quick_charge_info *info,
+				      s64 current_gap, int vbat, int target_fv,
+				      int last_stage_fv)
 {
-	int i;
-	int vstep = 0;
-	bool decrease = false;
-
-	if (cur_cap <= 0) {
-		cur_cap = -cur_cap;
-		decrease = true;
-	}
+	s64 vbat_gap = (s64)target_fv - vbat;
+	s64 fv_limit = last_stage_fv;
+	int cycles = 0, i;
 
 	/* cv can not add step */
-	if (info->proc_data.cur_stage[0] % 2 && !decrease)
+	if (info->proc_data.cur_stage[0] % 2 && current_gap > 0)
 		return MCA_QUICK_CHG_DEFAULT_VSTEP;
 
-	for (i = 0; i < VSTEP_PARA_MAX_GROUP; i++) {
-		if (!info->vstep_para[i].volt_ratio)
-			break;
-
-		if (info->vstep_para[i].volt_ratio != info->proc_data.ratio)
-			continue;
-
-		if (info->vstep_para[i].cur_gap <= cur_cap) {
-			vstep = MCA_QUICK_CHG_DEFAULT_VSTEP *
-				info->vstep_para[i].vstep_ratio;
-			break;
-		}
+	/* P11 limits multi-step adjustments near float and on aged cells. */
+	if (info->vstep_cycle_profile) {
+		if (strategy_class_fg_ops_get_cyclecount(&cycles) || cycles < 0 ||
+		    cycles >= 800 || vbat <= 0 || target_fv <= 0 ||
+		    last_stage_fv <= 0)
+			return MCA_QUICK_CHG_DEFAULT_VSTEP;
+		if ((u32)cycles >= info->drop_fv_cycle)
+			fv_limit = (s64)target_fv + info->drop_fv_value;
+		if (fv_limit - vbat < 100)
+			return MCA_QUICK_CHG_DEFAULT_VSTEP;
 	}
 
-	if (!vstep)
-		vstep = MCA_QUICK_CHG_DEFAULT_VSTEP;
+	if (current_gap < 0)
+		current_gap = -current_gap;
 
-	return vstep;
+	for (i = 0; i < VSTEP_PARA_MAX_GROUP; i++) {
+		const struct mca_quick_charge_volt_step_para *row =
+			&info->vstep_para[i];
+
+		if (!row->volt_ratio)
+			break;
+		if (row->volt_ratio != info->proc_data.ratio ||
+		    current_gap < row->cur_gap)
+			continue;
+		if (info->anti_overvoltage_strategy &&
+		    (cycles > row->cycle_count || vbat_gap < row->vbat_gap))
+			continue;
+		return MCA_QUICK_CHG_DEFAULT_VSTEP * max(row->vstep_ratio, 1);
+	}
+
+	return MCA_QUICK_CHG_DEFAULT_VSTEP;
 }
 
 #define OVER_VOLATGE_COUNT 3
@@ -2837,12 +2846,12 @@ strategy_quickchg_enable_buck_charging(struct mca_quick_charge_info *info,
 /* todo: add mutil battery process */
 static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
 {
+	const struct mca_quick_charge_volt_para_info *volts =
+		info->proc_data.cur_volt_para[FG_IC_MASTER];
 	int vbat = info->proc_data.vbat[FG_IC_MASTER];
 	int ibat = info->proc_data.ibat_total;
 	int cur_stage = info->proc_data.cur_stage[FG_IC_MASTER];
-	int cur_min = info->proc_data.cur_volt_para[FG_IC_MASTER]
-			      ->volt_para[cur_stage / 2]
-			      .current_min;
+	int cur_min;
 	int ret, ibus, cur_max, vstep;
 	int vbat_th;
 	int final_vstep;
@@ -2850,11 +2859,15 @@ static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
 	static u64 last_boost_time_ms;
 	static u64 last_buck_time_ms;
 	int vbus_mv;
-	int volt_para_size =
-		info->proc_data.cur_volt_para[FG_IC_MASTER]->volt_para_size;
+	int volt_para_size;
 	u64 boost_time_diff_ms = time_now_ms - last_boost_time_ms;
 	u64 buck_time_diff_ms = time_now_ms - last_buck_time_ms;
 
+	if (!volts || !volts->volt_para || cur_stage < 0 ||
+	    cur_stage / 2 >= volts->volt_para_size)
+		return -EINVAL;
+	volt_para_size = volts->volt_para_size;
+	cur_min = volts->volt_para[cur_stage / 2].current_min;
 	ret = mca_quick_charge_update_ibus(info);
 	if (ret) {
 		mca_log_err("regulation get ibus failed\n");
@@ -2872,7 +2885,8 @@ static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
 	}
 
 	vbat_th = mca_quick_charge_select_min_vbatt_th(info);
-	vstep = mca_quick_charge_get_vstep(cur_max - ibat, info);
+	vstep = mca_quick_charge_get_vstep(info, (s64)cur_max - ibat, vbat,
+		vbat_th, volts->volt_para[volt_para_size - 1].voltage);
 
 	if (info->proc_data.adp_type != XM_CHARGER_TYPE_PPS) {
 		info->proc_data.ibus_compensation = 0;
@@ -4184,30 +4198,82 @@ static void update_batt_para(struct mca_quick_charge_info *info)
 		curr_batt_index[FG_IC_MASTER], curr_batt_index[FG_IC_SLAVE]);
 }
 
-static void
-mca_quick_charge_parse_vstep_para(struct mca_quick_charge_info *info)
+static int mca_quick_charge_vstep_u32(struct device_node *node, const char *name,
+				      u32 fallback, u32 *value)
+{
+	*value = fallback;
+	if (!of_find_property(node, name, NULL))
+		return 0;
+	if (of_property_count_u32_elems(node, name) != 1)
+		return -EINVAL;
+	return of_property_read_u32(node, name, value);
+}
+
+static int mca_quick_charge_parse_vstep_para(struct mca_quick_charge_info *info)
 {
 	struct device_node *node = info->dev->of_node;
-	int row, col, len;
-	int data[VSTEP_PARA_MAX_GROUP * MCA_QUICK_CHG_VSTEP_PARA_MAX] = { 0 };
+	int data[VSTEP_PARA_MAX_GROUP * VSTEP_CYCLE_COLUMNS];
+	int width = VSTEP_LEGACY_COLUMNS, off, len;
+	u32 anti;
+
+	/*
+	 * Both annibale DT generations identify the five-column binding.
+	 * Its anti-overvoltage switch selects comparisons, not the row width.
+	 */
+	if (of_find_property(node, "effective-on-p-generation", NULL) ||
+	    of_find_property(node, "anti-overvoltage-strategy", NULL)) {
+		const struct mca_hwid *hwid = mca_get_hwid_info();
+
+		if (!hwid || hwid->platform_version != HARDWARE_PROJECT_P11 ||
+		    of_property_read_bool(node, "base-flip-same") ||
+		    of_property_read_bool(node, "enable-vstep-ex"))
+			return -EOPNOTSUPP;
+		if (mca_quick_charge_vstep_u32(node, "anti-overvoltage-strategy",
+					       0, &anti) || anti > 1 ||
+		    mca_quick_charge_vstep_u32(node, "drop_fv_cycle", 300,
+					       &info->drop_fv_cycle) ||
+		    mca_quick_charge_vstep_u32(node, "drop_fv_value", 20,
+					       &info->drop_fv_value) ||
+		    info->drop_fv_cycle > INT_MAX || info->drop_fv_value > INT_MAX)
+			return -EINVAL;
+		info->anti_overvoltage_strategy = anti;
+		info->vstep_cycle_profile = true;
+		width = VSTEP_CYCLE_COLUMNS;
+	}
+	if (!of_find_property(node, "vstep_para", NULL))
+		return info->vstep_cycle_profile ? -EINVAL : 0;
 
 	len = mca_parse_dts_string_array(node, "vstep_para", data,
-					 VSTEP_PARA_MAX_GROUP,
-					 MCA_QUICK_CHG_VSTEP_PARA_MAX);
+					 VSTEP_PARA_MAX_GROUP, width);
 	if (len < 0)
-		return;
+		return len;
+	for (off = 0; off < len; off += width) {
+		struct mca_quick_charge_volt_step_para *row =
+			&info->vstep_para[off / width];
 
-	for (row = 0; row < len / MCA_QUICK_CHG_VSTEP_PARA_MAX; row++) {
-		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
-		      MCA_QUICK_CHG_VOLT_RATIO;
-		info->vstep_para[row].volt_ratio = data[col];
-		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
-		      MCA_QUICK_CHG_CURRENT;
-		info->vstep_para[row].cur_gap = data[col];
-		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
-		      MCA_QUICK_CHG_VSTEP_RATIO;
-		info->vstep_para[row].vstep_ratio = data[col];
+		row->volt_ratio = data[off];
+		row->vstep_ratio = data[off + width - 1];
+		if (width == VSTEP_CYCLE_COLUMNS) {
+			row->cycle_count = data[off + 1];
+			row->cur_gap = data[off + 2];
+			row->vbat_gap = data[off + 3];
+		} else {
+			row->cur_gap = data[off + 1];
+		}
+		/* A zeroed legacy terminator and a zero legacy multiplier both
+		 * selected the default step in the original three-column driver.
+		 */
+		if (width == VSTEP_LEGACY_COLUMNS && !row->volt_ratio &&
+		    !row->cur_gap && !row->vstep_ratio && off + width == len)
+			break;
+		if ((row->volt_ratio != 1 && row->volt_ratio != 2 &&
+		     row->volt_ratio != 4) || row->cur_gap < 0 ||
+		    row->cycle_count < 0 || row->vbat_gap < 0 ||
+		    row->vstep_ratio < (width == VSTEP_CYCLE_COLUMNS ? 1 : 0) ||
+		    row->vstep_ratio > INT_MAX / MCA_QUICK_CHG_DEFAULT_VSTEP)
+			return -EINVAL;
 	}
+	return 0;
 }
 
 static void mca_quick_charge_parse_pmic_single_cp_charging_info(
@@ -4607,7 +4673,6 @@ static int mca_quick_charge_parse_dt(struct mca_quick_charge_info *info)
 	mca_quick_charge_parse_pmic_single_cp_charging_info(node, info);
 	mca_quick_charge_parse_chg_mode_info(node, info);
 	/* charge para */
-	mca_quick_charge_parse_vstep_para(info);
 	ret = mca_quick_charge_parse_batt_info(info, 0);
 	if (info->support_base_flip) {
 		mca_log_err("parse mode for paraller batt\n");
@@ -5664,6 +5729,11 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 	}
 
 	info->dev = &pdev->dev;
+	ret = mca_quick_charge_parse_vstep_para(info);
+	if (ret) {
+		mca_log_err("wired quick charge disabled: invalid vstep calibration (%d)\n", ret);
+		return ret;
+	}
 	platform_set_drvdata(pdev, info);
 	ret = mca_quick_charge_parse_dt(info);
 	if (ret) {

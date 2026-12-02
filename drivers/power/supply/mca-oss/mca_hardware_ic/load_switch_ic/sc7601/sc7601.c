@@ -378,11 +378,11 @@ static int sc7601_probe(struct i2c_client *client)
 	ret = sc7601_init_device(sc);
 	if (ret)
 		return ret;
+	sc->present = true;
 	ret = platform_class_loadsw_register_ops(sc->role, &sc7601_chg_ops, sc);
 	if (ret)
 		return ret;
 
-	sc->present = true;
 	sc760x_dev_dump(sc);
 
 #ifdef CONFIG_DEBUG_FS
@@ -397,7 +397,10 @@ static int sc7601_probe(struct i2c_client *client)
 
 static void sc_loadswitch_remove(struct i2c_client *client)
 {
-	mca_debugfs_remove_groups(i2c_get_clientdata(client));
+	struct sc7601_device *sc = i2c_get_clientdata(client);
+
+	platform_class_loadsw_unregister_ops(sc->role, &sc7601_chg_ops, sc);
+	mca_debugfs_remove_groups(sc);
 }
 
 static void sc_loadswitch_shutdown(struct i2c_client *client)

@@ -21,6 +21,7 @@
 
 #include <linux/gpio.h>
 #include <linux/i2c.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -54,6 +55,7 @@ struct boost_bypass_dev {
 	struct device *dev;
 	struct i2c_client *client;
 	struct notifier_block panel_nb;
+	struct mutex io_lock;
 
 	bool suport_hbm;
 	u32 vout_threshold;

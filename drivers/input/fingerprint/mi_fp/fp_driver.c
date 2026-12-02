@@ -45,75 +45,6 @@ static bool fp_ready;
 
 #ifndef XIAOMI_DRM_INTERFACE_WA
 
-static struct drm_panel *prim_panel;
-static void *cookie = NULL;
-#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
-static struct drm_panel *sec_panel;
-static void *cookie_sec = NULL;
-#endif
-
-static int fp_check_panel(struct device_node *np)
-{
-	int i;
-	int count;
-	struct device_node *node;
-	struct drm_panel *panel = ERR_PTR(-ENODEV);
-
-	if(!np) {
-		pr_err("device is null,failed to find active panel\n");
-		return -ENODEV;
-	}
-	count = of_count_phandle_with_args(np, "panel", NULL);
-	pr_info("%s:of_count_phandle_with_args:count=%d\n", __func__,count);
-	if (count <= 0) {
-	#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
-		goto find_sec_panel;
-	#endif
-		return -ENODEV;
-	}
-	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "panel", i);
-		panel = of_drm_find_panel(node);
-		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			prim_panel = panel;
-			pr_info("%s:prim_panel = panel\n", __func__);
-			break;
-		} else {
-			prim_panel = NULL;
-			pr_info("%s:prim_panel = NULL\n", __func__);
-		}
-	}
-	if (PTR_ERR(prim_panel) == -EPROBE_DEFER) {
-		pr_err("%s ERROR: Cannot find prim_panel of node!", __func__);
-	}
-
-#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
-find_sec_panel:
-	count = of_count_phandle_with_args(np, "panel1", NULL);
-	pr_info("%s:of_count_phandle_with_args:count=%d\n", __func__,count);
-	if (count <= 0)
-		return -ENODEV;
-	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "panel1", i);
-		panel = of_drm_find_panel(node);
-		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			sec_panel = panel;
-			pr_info("%s:sec_panel = panel\n", __func__);
-			break;
-		} else {
-			sec_panel = NULL;
-			pr_info("%s:sec_panel = NULL\n", __func__);
-		}
-	}
-	if (PTR_ERR(sec_panel) == -EPROBE_DEFER) {
-		pr_err("%s ERROR: Cannot find sec_panel of node!", __func__);
-	}
-#endif
-	return IS_ERR(panel) ? PTR_ERR(panel) : 0;
-}
-
 static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_tag notifier_tag,
             struct panel_event_notification *notification, void *client_data)
 {
@@ -129,85 +60,106 @@ static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_t
 	if(notification->notif_data.early_trigger) {
 		return;
 	}
-	if(notifier_tag == PANEL_EVENT_NOTIFICATION_PRIMARY || notifier_tag == PANEL_EVENT_NOTIFICATION_SECONDARY){
-		switch (notification->notif_type) {
-			case DRM_PANEL_EVENT_UNBLANK:
-				pr_debug("%s:DRM_PANEL_EVENT_UNBLANK\n", __func__);
-				if (fp_dev->device_available == 1) {
-					fp_dev->fb_black = 0;
-					if (fp_dev->fp_netlink_enabled)
-						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_ON);
-				}
-				break;
-			case DRM_PANEL_EVENT_BLANK:
-				pr_debug("%s:DRM_PANEL_EVENT_BLANK\n", __func__);
-				if (fp_dev->device_available == 1) {
-					fp_dev->fb_black = 1;
-					fp_dev->wait_finger_down = true;
-					if (fp_dev->fp_netlink_enabled)
-						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_OFF);
-				}
-				break;
-			default:
-				break;
-		}
+	if (notifier_tag != PANEL_EVENT_NOTIFICATION_PRIMARY &&
+	    notifier_tag != PANEL_EVENT_NOTIFICATION_SECONDARY)
+		return;
+
+	switch (notification->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+		WRITE_ONCE(fp_dev->fb_black, 0);
+		if (READ_ONCE(fp_dev->device_available) && READ_ONCE(fp_dev->fp_netlink_enabled))
+			fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_ON);
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+		WRITE_ONCE(fp_dev->fb_black, 1);
+		WRITE_ONCE(fp_dev->wait_finger_down, true);
+		if (READ_ONCE(fp_dev->device_available) && READ_ONCE(fp_dev->fp_netlink_enabled))
+			fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_OFF);
+		break;
+	default:
+		break;
 	}
+}
+
+/*
+ * An inactive candidate can defer while the selected panel is ready.
+ * Keep scanning and retry only transient failures.
+ */
+static bool fp_subscribe_panel(struct fp_device *d, struct device_node *screen,
+			       const char *property, enum panel_event_notifier_tag tag,
+			       enum panel_event_notifier_client client, void **cookie)
+{
+	struct device_node *node;
+	struct drm_panel *panel;
+	void *registration;
+	int i, count;
+	bool deferred = false;
+
+	if (*cookie)
+		return false;
+	count = of_count_phandle_with_args(screen, property, NULL);
+	for (i = 0; i < count; i++) {
+		node = of_parse_phandle(screen, property, i);
+		if (!node)
+			continue;
+		panel = of_drm_find_panel(node);
+		of_node_put(node);
+		if (IS_ERR_OR_NULL(panel)) {
+			if (PTR_ERR(panel) == -EPROBE_DEFER)
+				deferred = true;
+			continue;
+		}
+		registration = panel_event_notifier_register(tag, client, panel,
+			fp_screen_state_for_fingerprint_callback, d);
+		if (IS_ERR_OR_NULL(registration)) {
+			pr_warn_ratelimited("fingerprint: %s notifier registration failed: %ld\n",
+					    property, PTR_ERR(registration));
+			return PTR_ERR(registration) == -ENOMEM ||
+			       PTR_ERR(registration) == -EPROBE_DEFER;
+		}
+		*cookie = registration;
+		return false;
+	}
+	return deferred;
 }
 
 static void fp_register_panel_notifier_work(struct work_struct *work)
 {
-	struct fp_device *fp_dev = container_of(work, struct fp_device, screen_state_dw.work);
-	int error = 0;
-	static int retry_count = 0;
-	struct device_node *node;
-	node = of_find_node_by_name(NULL, "fingerprint-screen");
-	if (!node) {
-		pr_err("%s ERROR: Cannot find node with panel!", __func__);
+	struct fp_device *d = container_of(work, struct fp_device, screen_state_dw.work);
+	struct device_node *screen;
+	bool retry;
+
+	if (!READ_ONCE(fp_ready))
 		return;
-	}
+	screen = of_find_node_by_name(NULL, "fingerprint-screen");
+	if (!screen)
+		return;
 
-	error = fp_check_panel(node);
-	of_node_put(node);
-	if (prim_panel) {
-		pr_info("success to get primary panel, retry times = %d",retry_count);
-		if (IS_ERR_OR_NULL(cookie)) {
-			cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
-					PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT, prim_panel,
-					fp_screen_state_for_fingerprint_callback, (void*)fp_dev);
-			if (IS_ERR(cookie))
-				pr_err("%s:Failed to register for prim_panel events\n", __func__);
-			else
-				pr_info("%s:prim_panel_event_notifier_register register succeed\n", __func__);
-		}
-	} else {
-		pr_err("Failed to register primary panel notifier, try again\n");
-		if (retry_count++ < 5) {
-			queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
-		} else {
-			pr_err("Failed to register primary panel notifier, not try\n");
-		}
-	}
-
+	retry = fp_subscribe_panel(d, screen, "panel", PANEL_EVENT_NOTIFICATION_PRIMARY,
+				   PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT, &d->panel_cookie);
 #if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
-	if (sec_panel) {
-		pr_info("success to get second panel, retry times = %d",retry_count);
-		if (!cookie_sec) {
-			cookie_sec = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_SECONDARY,
-					PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT_SECOND, sec_panel,
-					fp_screen_state_for_fingerprint_callback, (void*)fp_dev);
-			if (IS_ERR(cookie_sec))
-				pr_err("%s:Failed to register for sec_panel events\n", __func__);
-			else
-				pr_info("%s:sec_panel_event_notifier_register register succeed\n", __func__);
-		}
-	} else {
-		pr_err("Failed to register second panel notifier, try again\n");
-		if (retry_count++ < 5) {
-			queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
-		} else {
-			pr_err("Failed to register second panel notifier, not try\n");
-		}
-    }
+	if (fp_subscribe_panel(d, screen, "panel1", PANEL_EVENT_NOTIFICATION_SECONDARY,
+			       PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT_SECOND,
+			       &d->secondary_panel_cookie))
+		retry = true;
+#endif
+	of_node_put(screen);
+	if (retry && READ_ONCE(fp_ready))
+		queue_delayed_work(system_power_efficient_wq, &d->screen_state_dw, 5 * HZ);
+}
+
+static void fp_stop_panel_notifier(struct fp_device *d)
+{
+	cancel_delayed_work_sync(&d->screen_state_dw);
+	if (d->panel_cookie) {
+		panel_event_notifier_unregister_sync(d->panel_cookie);
+		d->panel_cookie = NULL;
+	}
+#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
+	if (d->secondary_panel_cookie) {
+		panel_event_notifier_unregister_sync(d->secondary_panel_cookie);
+		d->secondary_panel_cookie = NULL;
+	}
 #endif
 }
 #endif /*XIAOMI_DRM_INTERFACE_WA*/
@@ -699,8 +651,8 @@ static irqreturn_t fp_irq(int irq, void *handle)
 #endif
 	fp_acquire_stay_wake_time_ms(fp_dev, WAKELOCK_HOLD_TIME);
 	fp_netlink_send(fp_dev, FP_NETLINK_IRQ);
-	if ((fp_dev->wait_finger_down == true) && (fp_dev->fb_black == 1)) {
-		fp_dev->wait_finger_down = false;
+	if (READ_ONCE(fp_dev->wait_finger_down) && READ_ONCE(fp_dev->fb_black)) {
+		WRITE_ONCE(fp_dev->wait_finger_down, false);
 	}
 	return IRQ_HANDLED;
 }
@@ -761,7 +713,7 @@ static long __fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			if(fp_dev->fp_netlink_enabled)
 				fp_netlink_destroy(fp_dev);
 			fp_dev->fp_netlink_enabled = 0;
-			fp_dev->device_available = 0;
+			WRITE_ONCE(fp_dev->device_available, 0);
 			break;
 
 		case FP_IOC_ENABLE_IRQ:
@@ -1224,13 +1176,8 @@ static int __fp_open(struct inode *inode, struct file *filp)
 		if (status == 0) {
 			filp->private_data = fp_dev;
 			nonseekable_open(inode, filp);
-#ifndef XIAOMI_DRM_INTERFACE_WA
-			if (fp_dev->screen_state_wq) {
-				queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
-				pr_info("%s:queue_delayed_work\n", __func__);
-			}
-#endif
-		fp_dev->device_available = 1;
+
+			WRITE_ONCE(fp_dev->device_available, 1);
 		}
 	}
 
@@ -1320,13 +1267,8 @@ static int __fp_release(struct inode *inode, struct file *filp)
 			free_irq(fp_dev->irq_num, fp_dev);
 			fp_dev->irq_request = false;
 		}
-#ifndef XIAOMI_DRM_INTERFACE_WA
-	if (fp_dev->screen_state_wq) {
-		cancel_delayed_work_sync(&fp_dev->screen_state_dw);
-		pr_info("%s:cancel_delayed_work_sync\n", __func__);
-	}
-#endif
-	fp_dev->device_available = 0;
+
+	WRITE_ONCE(fp_dev->device_available, 0);
 	}
 	else if (minor_no == MINOR_NUM_MIFP_ID) {
 		pr_debug("Found MIFP_ID\n" );
@@ -1739,15 +1681,9 @@ static int fp_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto input;
 	}
-	d->screen_state_wq = create_singlethread_workqueue("screen_state_wq");
-	if (!d->screen_state_wq) {
-		ret = -ENOMEM;
-		goto wake;
-	}
-	INIT_DELAYED_WORK(&d->screen_state_dw, fp_register_panel_notifier_work);
 	ret = fp_netlink_init(d);
 	if (ret)
-		goto work;
+		goto wake;
 	d->fp_netlink_enabled = 1;
 	ret = xiaomifp_evdev_init(d);
 	if (ret)
@@ -1790,6 +1726,10 @@ static int fp_probe(struct platform_device *pdev)
 	list_add(&d->device_entry, &device_list);
 	mutex_unlock(&device_list_lock);
 	WRITE_ONCE(fp_ready, true);
+#ifndef XIAOMI_DRM_INTERFACE_WA
+	INIT_DEFERRABLE_WORK(&d->screen_state_dw, fp_register_panel_notifier_work);
+	queue_delayed_work(system_power_efficient_wq, &d->screen_state_dw, 0);
+#endif
 	mutex_unlock(&fp_api_lock);
 	return 0;
 ultra:
@@ -1811,9 +1751,6 @@ handler:
 netlink:
 	fp_netlink_destroy(d);
 	d->fp_netlink_enabled = 0;
-work:
-	destroy_workqueue(d->screen_state_wq);
-	d->screen_state_wq = NULL;
 wake:
 	wakeup_source_unregister(d->wakesrc);
 	d->wakesrc = NULL;
@@ -1832,16 +1769,12 @@ static int fp_remove(struct platform_device *pdev)
 
 	mutex_lock(&fp_api_lock);
 	WRITE_ONCE(fp_ready, false);
+#ifndef XIAOMI_DRM_INTERFACE_WA
+	fp_stop_panel_notifier(d);
+#endif
 	wake_up_interruptible(&d->read_wait_queue_ipc);
 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
 	xiaomifp_evdev_remove();
-	cancel_delayed_work_sync(&d->screen_state_dw);
-	destroy_workqueue(d->screen_state_wq);
-	d->screen_state_wq = NULL;
-	if (!IS_ERR_OR_NULL(cookie))
-		panel_event_notifier_unregister(cookie);
-	cookie = NULL;
-	prim_panel = NULL;
 	if (d->irq_request) {
 		free_irq(d->irq_num, d);
 		d->irq_request = false;

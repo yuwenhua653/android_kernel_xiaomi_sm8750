@@ -18,6 +18,9 @@
  */
 #include <linux/kernel.h>
 #include <linux/string.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/srcu.h>
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -33,10 +36,7 @@
 #define MCA_LOADSW_MAX_NUM 2
 #define STRING_MAX_LEN 200
 
-#define platform_loadsw_ops_invalid(data, name) \
-	(!data || !data->ops || !data->ops->name)
-
-struct platform_cp_class_ops_data {
+struct loadsw_provider {
 	struct platform_class_loadsw_ops *ops;
 	void *data;
 };
@@ -50,7 +50,7 @@ struct platform_loadsw_dev {
 	bool low_power;
 };
 
-static struct platform_loadsw_dev *g_platform_loadsw_dev;
+
 
 union platform_loadsw_propval {
 	unsigned int uintval;
@@ -65,89 +65,122 @@ enum loadsw_attr_list {
 	LOADSW_PROP_LOW_POWER,
 };
 
-static struct platform_cp_class_ops_data g_platform_cp_data[LOADSW_ROLE_MAX];
+/* A provider may sleep or call back into the class from another operation. */
+static struct loadsw_provider __rcu *loadsw_providers[LOADSW_ROLE_MAX];
+static DEFINE_MUTEX(loadsw_providers_lock);
+DEFINE_STATIC_SRCU(loadsw_srcu);
 
-static inline struct platform_cp_class_ops_data *
-platform_loadsw_class_get_ic_ops(unsigned int role)
+static struct loadsw_provider *loadsw_provider_get(unsigned int role, int *idx)
 {
-	if (role >= LOADSW_ROLE_MAX || g_platform_cp_data[role].ops == NULL)
+	*idx = srcu_read_lock(&loadsw_srcu);
+	if (role >= LOADSW_ROLE_MAX)
 		return NULL;
-
-	return &g_platform_cp_data[role];
+	return srcu_dereference(loadsw_providers[role], &loadsw_srcu);
 }
 
 int platform_class_loadsw_register_ops(unsigned int role,
-				       struct platform_class_loadsw_ops *ops,
-				       void *data)
+		struct platform_class_loadsw_ops *ops, void *data)
 {
-	if (role >= LOADSW_ROLE_MAX || !data || !ops)
+	struct loadsw_provider *provider;
+
+	if (role >= LOADSW_ROLE_MAX || !ops || !data)
 		return -EOPNOTSUPP;
-
-	g_platform_cp_data[role].data = data;
-	g_platform_cp_data[role].ops = ops;
-
+	provider = kmalloc(sizeof(*provider), GFP_KERNEL);
+	if (!provider)
+		return -ENOMEM;
+	provider->ops = ops;
+	provider->data = data;
+	mutex_lock(&loadsw_providers_lock);
+	if (rcu_access_pointer(loadsw_providers[role])) {
+		mutex_unlock(&loadsw_providers_lock);
+		kfree(provider);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(loadsw_providers[role], provider);
+	mutex_unlock(&loadsw_providers_lock);
 	return 0;
 }
 EXPORT_SYMBOL(platform_class_loadsw_register_ops);
 
+int platform_class_loadsw_unregister_ops(unsigned int role,
+		struct platform_class_loadsw_ops *ops, void *data)
+{
+	struct loadsw_provider *provider;
+
+	if (role >= LOADSW_ROLE_MAX || !ops || !data)
+		return -EINVAL;
+	mutex_lock(&loadsw_providers_lock);
+	provider = rcu_dereference_protected(loadsw_providers[role],
+					     lockdep_is_held(&loadsw_providers_lock));
+	if (!provider || provider->ops != ops || provider->data != data) {
+		mutex_unlock(&loadsw_providers_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(loadsw_providers[role], NULL);
+	mutex_unlock(&loadsw_providers_lock);
+	synchronize_srcu(&loadsw_srcu);
+	kfree(provider);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(platform_class_loadsw_unregister_ops);
+
 int platform_class_loadsw_get_present(unsigned int role, bool *present)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_loadsw_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct loadsw_provider *provider = loadsw_provider_get(role, &idx);
 
-	if (platform_loadsw_ops_invalid(temp_data, loadsw_get_present))
-		return -1;
-
-	return temp_data->ops->loadsw_get_present(present, temp_data->data);
+	if (provider && provider->ops->loadsw_get_present)
+		ret = provider->ops->loadsw_get_present(present, provider->data);
+	srcu_read_unlock(&loadsw_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_loadsw_get_present);
 
 int platform_class_loadsw_get_ibat_limit(unsigned int role, int *ibat_limit)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_loadsw_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct loadsw_provider *provider = loadsw_provider_get(role, &idx);
 
-	if (platform_loadsw_ops_invalid(temp_data, loadsw_get_ibat_limit))
-		return -1;
-
-	return temp_data->ops->loadsw_get_ibat_limit(ibat_limit,
-						     temp_data->data);
+	if (provider && provider->ops->loadsw_get_ibat_limit)
+		ret = provider->ops->loadsw_get_ibat_limit(ibat_limit, provider->data);
+	srcu_read_unlock(&loadsw_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_loadsw_get_ibat_limit);
 
 int platform_class_loadsw_set_ibat_limit(unsigned int role, int val)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_loadsw_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct loadsw_provider *provider = loadsw_provider_get(role, &idx);
 
-	if (platform_loadsw_ops_invalid(temp_data, loadsw_set_ibat_limit))
-		return -1;
-
-	return temp_data->ops->loadsw_set_ibat_limit(val, temp_data->data);
+	if (provider && provider->ops->loadsw_set_ibat_limit)
+		ret = provider->ops->loadsw_set_ibat_limit(val, provider->data);
+	srcu_read_unlock(&loadsw_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_loadsw_set_ibat_limit);
 
 int platform_class_loadsw_set_lowpower_mode(unsigned int role, bool mode)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_loadsw_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct loadsw_provider *provider = loadsw_provider_get(role, &idx);
 
-	if (platform_loadsw_ops_invalid(temp_data, loadsw_set_lowpower_mode))
-		return -1;
-
-	return temp_data->ops->loadsw_set_lowpower_mode(mode, temp_data->data);
+	if (provider && provider->ops->loadsw_set_lowpower_mode)
+		ret = provider->ops->loadsw_set_lowpower_mode(mode, provider->data);
+	srcu_read_unlock(&loadsw_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_loadsw_set_lowpower_mode);
 
 int platform_class_loadsw_get_lowpower_mode(unsigned int role, bool *mode)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_loadsw_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct loadsw_provider *provider = loadsw_provider_get(role, &idx);
 
-	if (platform_loadsw_ops_invalid(temp_data, loadsw_get_lowpower_mode))
-		return -1;
-
-	return temp_data->ops->loadsw_get_lowpower_mode(mode, temp_data->data);
+	if (provider && provider->ops->loadsw_get_lowpower_mode)
+		ret = provider->ops->loadsw_get_lowpower_mode(mode, provider->data);
+	srcu_read_unlock(&loadsw_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_loadsw_get_lowpower_mode);
 
@@ -172,8 +205,8 @@ static int platform_loadsw_dev_parse_dt(struct platform_loadsw_dev *loadsw)
 	mca_log_info("loadsw dir list max count: %d, %d\n", count,
 		     loadsw->loadsw_num);
 
-	if (count != loadsw->loadsw_num)
-		mca_log_err("loadsw_num can't match loadsw_dir_list count\n");
+	if (count < 0 || count > MCA_LOADSW_MAX_NUM || count != loadsw->loadsw_num)
+		return -EINVAL;
 
 	for (int i = 0; i < count; i++) {
 		ret = mca_parse_dts_string_index(node, "loadsw-dir-list", i,
@@ -216,8 +249,9 @@ static ssize_t loadsw_sysfs_show(struct device *dev,
 {
 	struct mca_sysfs_attr_info *attr_info;
 	int *loadsw_index;
-	union platform_loadsw_propval val;
+	union platform_loadsw_propval val = { 0 };
 	ssize_t count = 0;
+	int ret;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 					  loadsw_sysfs_field_tbl,
@@ -234,18 +268,24 @@ static ssize_t loadsw_sysfs_show(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case LOADSW_PROP_CHIP_OK:
-		platform_class_loadsw_get_present(*loadsw_index,
+		ret = platform_class_loadsw_get_present(*loadsw_index,
 						  &(val.boolval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.boolval);
 		break;
 	case LOADSW_PROP_IBAT_LIMIT:
-		platform_class_loadsw_get_ibat_limit(*loadsw_index,
+		ret = platform_class_loadsw_get_ibat_limit(*loadsw_index,
 						     &(val.intval));
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.boolval);
+		if (ret < 0)
+			return ret;
+		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case LOADSW_PROP_LOW_POWER:
-		platform_class_loadsw_get_lowpower_mode(*loadsw_index,
+		ret = platform_class_loadsw_get_lowpower_mode(*loadsw_index,
 							&(val.boolval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.boolval);
 		break;
 	default:
@@ -261,6 +301,7 @@ static ssize_t loadsw_sysfs_store(struct device *dev,
 	struct mca_sysfs_attr_info *attr_info;
 	int *loadsw_index;
 	int val = 0;
+	int ret;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 					  loadsw_sysfs_field_tbl,
@@ -280,14 +321,18 @@ static ssize_t loadsw_sysfs_store(struct device *dev,
 	case LOADSW_PROP_IBAT_LIMIT:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
-		platform_class_loadsw_set_ibat_limit(*loadsw_index, val);
+		ret = platform_class_loadsw_set_ibat_limit(*loadsw_index, val);
+		if (ret < 0)
+			return ret;
 		mca_log_info("set ibat limit: %d\n", val);
 		break;
 	case LOADSW_PROP_LOW_POWER:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
-		platform_class_loadsw_set_lowpower_mode(*loadsw_index,
+		ret = platform_class_loadsw_set_lowpower_mode(*loadsw_index,
 							(bool)val);
+		if (ret < 0)
+			return ret;
 		mca_log_info("set low power %d\n", val);
 		break;
 	default:
@@ -302,55 +347,60 @@ static const char *const loadsw_dev_list[MCA_LOADSW_MAX_NUM] = {
 	[LOADSW_ROLE_SLAVE] = "slave",
 };
 
-static void loadsw_sysfs_create_group(struct platform_loadsw_dev *loadsw)
+static void loadsw_sysfs_remove_groups(struct platform_loadsw_dev *loadsw)
 {
-	const char *loadsw_dev_name;
+	int i;
 
-	mca_sysfs_init_attrs(loadsw_sysfs_attrs, loadsw_sysfs_field_tbl,
-			     LOADSW_SYSFS_ATTRS_SIZE);
-	for (int i = 0; i < loadsw->loadsw_num; i++) {
-		if (i > MCA_LOADSW_MAX_NUM) {
-			mca_log_err("loadsw sysfsdev out of limit\n");
-			return;
-		}
-		loadsw->sysfs_dev[i] = mca_sysfs_create_group(
-			"xm_power", loadsw->loadsw_dir_list[i],
-			&loadsw_sysfs_attr_group);
+	for (i = 0; i < loadsw->loadsw_num; i++) {
 		if (!loadsw->sysfs_dev[i])
-			mca_log_err("creat loadsw[%d] sysfs fail\n", i);
+			continue;
+		mca_sysfs_remove_group("xm_power", loadsw->sysfs_dev[i], &loadsw_sysfs_attr_group);
+		loadsw->sysfs_dev[i] = NULL;
 	}
+}
 
-	for (int i = 0; i < loadsw->loadsw_num; i++) {
-		int j;
+static int loadsw_sysfs_create_group(struct platform_loadsw_dev *loadsw)
+{
+	unsigned long roles = 0;
+	int i, role, ret;
 
-		loadsw_dev_name = dev_name(loadsw->sysfs_dev[i]);
-		for (j = 0; j < MCA_LOADSW_MAX_NUM; j++) {
-			if (strstr(loadsw_dev_name, loadsw_dev_list[j])) {
-				loadsw->loadsw_dev_index[j] = j;
-				dev_set_drvdata(loadsw->sysfs_dev[i],
-						&loadsw->loadsw_dev_index[j]);
-				mca_log_err(
-					"success match loadsw_dev_name = %s, loadsw_dev_list[%d]=%s\n",
-					loadsw_dev_name, j, loadsw_dev_list[j]);
-				break;
-			}
+	mca_sysfs_init_attrs(loadsw_sysfs_attrs, loadsw_sysfs_field_tbl, LOADSW_SYSFS_ATTRS_SIZE);
+	for (i = 0; i < loadsw->loadsw_num; i++) {
+		const char *name = loadsw->loadsw_dir_list[i];
+		int selected = -1;
+
+		for (role = 0; role < MCA_LOADSW_MAX_NUM; role++) {
+			if (!strstr(name, loadsw_dev_list[role]))
+				continue;
+			if (selected != -1)
+				goto bad_role;
+			selected = role;
 		}
-
-		if (j >= MCA_LOADSW_MAX_NUM) {
-			dev_set_drvdata(loadsw->sysfs_dev[j], NULL);
-			mca_log_err("fail match loadsw_dev_name =%s\n",
-				    loadsw_dev_name);
+		if (selected < 0 || (roles & BIT(selected)))
+			goto bad_role;
+		roles |= BIT(selected);
+		loadsw->loadsw_dev_index[i] = selected;
+		loadsw->sysfs_dev[i] = mca_sysfs_create_group("xm_power", name, &loadsw_sysfs_attr_group);
+		if (!loadsw->sysfs_dev[i]) {
+			ret = -ENODEV;
+			goto fail;
 		}
+		dev_set_drvdata(loadsw->sysfs_dev[i], &loadsw->loadsw_dev_index[i]);
 	}
+	return 0;
+
+bad_role:
+	ret = -EINVAL;
+fail:
+	loadsw_sysfs_remove_groups(loadsw);
+	return ret;
 }
 
 static int platform_loadsw_class_probe(struct platform_device *pdev)
 {
 	struct platform_loadsw_dev *l_dev;
-	static int probe_cnt;
 	int rc = 0;
 
-	mca_log_err("%s begin cnt %d\n", __func__, ++probe_cnt);
 	l_dev = devm_kzalloc(&pdev->dev, sizeof(*l_dev), GFP_KERNEL);
 	if (!l_dev)
 		return -ENOMEM;
@@ -363,17 +413,14 @@ static int platform_loadsw_class_probe(struct platform_device *pdev)
 		return rc;
 	}
 
-	g_platform_loadsw_dev = l_dev;
-
-	loadsw_sysfs_create_group(l_dev);
-
-	mca_log_err("%s success %d\n", __func__, ++probe_cnt);
-
-	return 0;
+	return loadsw_sysfs_create_group(l_dev);
 }
 
 static int platform_loadsw_class_remove(struct platform_device *pdev)
 {
+	struct platform_loadsw_dev *dev = platform_get_drvdata(pdev);
+
+	loadsw_sysfs_remove_groups(dev);
 	return 0;
 }
 

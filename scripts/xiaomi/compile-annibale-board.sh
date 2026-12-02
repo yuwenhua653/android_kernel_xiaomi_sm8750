@@ -154,6 +154,14 @@ if [[ "$PHASE" != prepare ]]; then
 	# Optional source check only: leave the saved annibale .config unchanged.
 	"${KMAKE[@]}" CONFIG_LEDS_AW21024=m drivers/leds/leds-aw21024.o \
 		2>&1 | tee "$OUT_DIR/optional-led-object.log"
+	if [[ "$OSS_POWER" == 1 ]]; then
+		# Build the alternate providers against this kernel without adding
+		# them to the board's modules.order or to a runtime load list.
+		chips=drivers/power/supply/mca-oss/mca_hardware_ic
+		"${KMAKE[@]}" CONFIG_MCA_EXTERNAL_CP_SC8541=m CONFIG_MCA_EXTERNAL_LOADSWITCH=m \
+			"$chips/charge_pump_ic/sc8541/sc8541.o" "$chips/load_switch_ic/sc7601/sc7601.o" \
+			2>&1 | tee "$OUT_DIR/optional-charger-objects.log"
+	fi
 fi
 if [[ "$PHASE" == full || "$PHASE" == qualify ]]; then
 	"${KMAKE[@]}" Image modules 2>&1 | tee "$OUT_DIR/full-build.log"

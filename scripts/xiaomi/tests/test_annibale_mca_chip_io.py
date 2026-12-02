@@ -10,11 +10,13 @@ class ChipIoTests(unittest.TestCase):
         cp = (chips / 'charge_pump_ic/sc8581/sc8581.c').read_text()
         ls = (chips / 'load_switch_ic/sc7601/sc7601.c').read_text()
         functions = [extract(cp, name) for name in
-                     ('cp_update_bits', 'sc8581_init_device', 'sc8581_set_operation_mode')]
+                     ('cp_update_bits', 'sc8581_init_device', 'sc8581_set_operation_mode',
+                      'sc8581_get_fsw', 'sc8581_get_tdie')]
         functions.extend(extract(ls, name) for name in
                          ('ls_update_bits', 'sc760x_set_lowpower_mode', 'sc7601_init_device'))
         fixture = (HERE / 'annibale_mca_chip_io_fixture.c').read_text()
-        compile_run(BASE + fixture.replace('/* PRODUCTION */', '\n'.join(functions)))
+        regs = (chips / 'charge_pump_ic/sc8581/inc/sc8581_reg.h').read_text()
+        compile_run(BASE + regs + fixture.replace('/* PRODUCTION */', '\n'.join(functions)))
 
 
 if __name__ == '__main__':

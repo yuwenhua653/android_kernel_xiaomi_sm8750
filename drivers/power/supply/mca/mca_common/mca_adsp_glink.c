@@ -45,7 +45,7 @@ struct mca_listener {
 struct mca_event {
 	struct work_struct work;
 	struct mca_glink *glink;
-	u32 owner, notification;
+	u32 owner, notification, data_len;
 	int state; /* -1: notification; otherwise PMIC_GLINK_STATE_* */
 	u8 data[MCA_GLINK_DATA_MAX];
 };
@@ -135,7 +135,7 @@ static void mca_dispatch(struct list_head *head, struct mca_event *event)
 			node->cb.sync_data_cb(node->data);
 		else if (event->state == -1 && node->cb.notify_cb)
 			node->cb.notify_cb(event->notification, event->data,
-					   sizeof(event->data), node->data);
+					   event->data_len, node->data);
 	}
 }
 
@@ -193,8 +193,8 @@ static void mca_queue_state(struct mca_glink *gd)
 }
 
 /* Called under state_lock. Bound memory use even if a listener stalls. */
-static void mca_queue_event(struct mca_glink *gd, int state, u32 owner,
-			    const struct mca_notification *msg)
+static void mca_queue_event(struct mca_glink *gd, u32 owner,
+			    const struct mca_notification *msg, u32 data_len)
 {
 	struct mca_event *event;
 
@@ -206,12 +206,11 @@ static void mca_queue_event(struct mca_glink *gd, int state, u32 owner,
 	if (!event)
 		goto dropped;
 	event->glink = gd;
-	event->state = state;
+	event->state = -1;
 	event->owner = owner;
-	if (msg) {
-		event->notification = le32_to_cpu(msg->notification);
-		memcpy(event->data, msg->data, sizeof(event->data));
-	}
+	event->notification = le32_to_cpu(msg->notification);
+	event->data_len = data_len;
+	memcpy(event->data, msg->data, data_len);
 	INIT_WORK(&event->work, mca_event_work);
 	atomic_inc(&gd->queued_events);
 	queue_work(gd->event_wq, &event->work);
@@ -239,7 +238,8 @@ static int mca_rx(void *priv, void *buf, size_t len)
 		memcpy(&msg, buf, len);
 		spin_lock_irqsave(&gd->state_lock, flags);
 		if (gd->up)
-			mca_queue_event(gd, -1, channel->owner, &msg);
+			mca_queue_event(gd, channel->owner, &msg,
+					(u32)(len - offsetof(struct mca_notification, data)));
 		spin_unlock_irqrestore(&gd->state_lock, flags);
 	} else {
 		spin_lock_irqsave(&gd->state_lock, flags);

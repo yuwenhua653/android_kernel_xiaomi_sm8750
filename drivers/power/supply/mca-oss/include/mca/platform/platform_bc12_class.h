@@ -18,5 +18,8 @@ struct platform_bc12_class_ops {
 int platform_bc12_class_ops_register(unsigned int role,
 				     struct platform_bc12_class_ops *ops,
 				     void *data);
+int platform_bc12_class_ops_unregister(unsigned int role,
+				     struct platform_bc12_class_ops *ops,
+				     void *data);
 
 #endif /* _MCA_PLATFORM_PLATFORM_BC12_CLASS_H_ */

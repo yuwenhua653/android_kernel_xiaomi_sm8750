@@ -131,6 +131,8 @@ struct qcom_subpmic {
 
 	struct list_head notify_list;
 	spinlock_t notify_lock;
+	bool stopping;
+	unsigned int sync_retries;
 
 	bool support_2s_charging;
 	bool support_dual_panel;
@@ -225,7 +227,9 @@ static int qcom_subpmic_set_qc_volt(void *data, int volt)
 	}
 
 	step = (real_type != XM_CHARGER_TYPE_HVDCP3P5) ? 800 : 500;
-	mca_adsp_glink_read_prop(SUBPMIC_PROP_BUS_VOLT, &vbus, sizeof(vbus));
+	rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_BUS_VOLT, &vbus, sizeof(vbus));
+	if (rc)
+		return rc;
 	vbus /= 1000;
 	delta = volt - vbus;
 	target = volt + ((delta == 0 || volt < vbus) ? step : -step);
@@ -234,7 +238,9 @@ static int qcom_subpmic_set_qc_volt(void *data, int volt)
 
 	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_QC_VOLT, &volt_cmd,
 				       sizeof(volt_cmd));
-	if (rc != 0 || sc->real_type == XM_CHARGER_TYPE_HVDCP2 ||
+	if (rc)
+		return rc;
+	if (sc->real_type == XM_CHARGER_TYPE_HVDCP2 ||
 	    volt_cmd == 5000)
 		return 0;
 
@@ -244,8 +250,10 @@ static int qcom_subpmic_set_qc_volt(void *data, int volt)
 	step_count = settle_thd ? abs(delta) / settle_thd : 0;
 	do {
 		msleep(50);
-		mca_adsp_glink_read_prop(SUBPMIC_PROP_BUS_VOLT, &vbus,
-					 sizeof(vbus));
+		rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_BUS_VOLT, &vbus,
+					      sizeof(vbus));
+		if (rc)
+			return rc;
 		vbus /= 1000;
 		mca_log_info("vbus: %d\n", vbus);
 		if (vbus < 4000 || sc->online == 0) {
@@ -267,8 +275,7 @@ static int qcom_subpmic_set_qc_volt_cmd(void *data, int cmd)
 	int val = cmd;
 
 	mca_log_info("set_qc_volt_cmd: %d\n", cmd);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_QC_VOLT_CMD, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_QC_VOLT_CMD, &val, sizeof(val));
 }
 
 static int qcom_subpmic_get_bus_volt(void *data, int *val)
@@ -494,9 +501,8 @@ static int qcom_subpmic_set_input_suspend(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("set input suspend %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_INPUT_SUSPEND, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_INPUT_SUSPEND, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_wireless_input_suspend(void *data, bool en)
@@ -504,45 +510,40 @@ static int qcom_subpmic_set_wireless_input_suspend(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("set wls input suspend %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_WLS_INPUT_SUSPEND, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_WLS_INPUT_SUSPEND, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_input_current_limit(void *data, int ma)
 {
 	int val = ma;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_INPUT_CURR_LIMIT, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_INPUT_CURR_LIMIT, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_wls_input_current_limit(void *data, int ma)
 {
 	int val = ma;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_WLS_INPUT_CURR_LIMIT, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_WLS_INPUT_CURR_LIMIT, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_input_volt_limit(void *data, int mv)
 {
 	int val = mv;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_INPUT_VOLT_LIMIT, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_INPUT_VOLT_LIMIT, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_charge_current(void *data, int ma)
 {
 	int val = ma;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_CHARGE_CURRENT, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_CHARGE_CURRENT, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_enable_charging(void *data, bool en)
@@ -550,9 +551,8 @@ static int qcom_subpmic_enable_charging(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("enable charging: %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_buck_fsw(void *data, int khz)
@@ -560,8 +560,7 @@ static int qcom_subpmic_set_buck_fsw(void *data, int khz)
 	int val = khz;
 
 	mca_log_info("set buck fsw: %d\n", khz);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_BUCK_FSW, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_BUCK_FSW, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_term_current(void *data, int ma)
@@ -569,8 +568,7 @@ static int qcom_subpmic_set_term_current(void *data, int ma)
 	int val = ma;
 
 	mca_log_info("set iterm: %d\n", ma);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_TERM_CURRENT, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_TERM_CURRENT, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_term_volt(void *data, int mv)
@@ -578,59 +576,52 @@ static int qcom_subpmic_set_term_volt(void *data, int mv)
 	int val = mv;
 
 	mca_log_info("set vterm: %d\n", mv);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_TERM_VOLT, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_TERM_VOLT, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_prechg_volt(void *data, int mv)
 {
 	int val = mv;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_PRECHG_VOLT, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_PRECHG_VOLT, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_prechg_current(void *data, int ma)
 {
 	int val = ma;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_PRECHG_CURRENT, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_PRECHG_CURRENT, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_usb_aicl_cont_thd(void *data, int mv)
 {
 	int val = mv;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_USB_AICL_CONT_THD, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_USB_AICL_CONT_THD, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_opt_fws(void *data, int val_in)
 {
 	int val = val_in;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_OPT_FWS, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_OPT_FWS, &val, sizeof(val));
 }
 
 static int qcom_subpmic_usb_adapter_allow_override(void *data, bool en)
 {
 	u8 val = en;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_USB_ADAP_OVERRIDE, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_USB_ADAP_OVERRIDE, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_qc3_volt(void *data, int mv)
 {
 	int val = mv;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_QC3_VOLT, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_QC3_VOLT, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_boost_enable(void *data, int src_enable)
@@ -638,8 +629,7 @@ static int qcom_subpmic_set_boost_enable(void *data, int src_enable)
 	int val = src_enable;
 
 	mca_log_info("set otg enable: 0x%2x\n", src_enable);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_BOOST_ENABLE, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_BOOST_ENABLE, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_boost_voltage(void *data, int src_value)
@@ -647,9 +637,8 @@ static int qcom_subpmic_set_boost_voltage(void *data, int src_value)
 	int val = src_value;
 
 	mca_log_info("set boost voltage: 0x%2x\n", src_value);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_BOOST_VOLTAGE, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_BOOST_VOLTAGE, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_aicl_enable(void *data, bool en)
@@ -657,8 +646,7 @@ static int qcom_subpmic_set_aicl_enable(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("set aicl enable: %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_AICL_ENABLE, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_AICL_ENABLE, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_rerun_aicl(void *data, bool en)
@@ -666,8 +654,7 @@ static int qcom_subpmic_set_rerun_aicl(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("set rerun aicl: %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_RERUN_AICL, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_RERUN_AICL, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_restart_aicl(void *data, bool en)
@@ -675,8 +662,7 @@ static int qcom_subpmic_set_restart_aicl(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("set restart aicl: %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_RESTART_AICL, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_RESTART_AICL, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_wls_vdd_flag(void *data, bool en)
@@ -684,42 +670,37 @@ static int qcom_subpmic_set_wls_vdd_flag(void *data, bool en)
 	u8 val = en;
 
 	mca_log_info("set wls vdd flag: %d\n", en & 1);
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_WLS_VDD_FLAG, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_WLS_VDD_FLAG, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_lpd_sbu1(void *data, int val_in)
 {
 	int val = val_in;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_LPD_SBU1, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_LPD_SBU1, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_lpd_control(void *data, int val_in)
 {
 	int val = val_in;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_LPD_CONTROL, &val, sizeof(val));
-	return 0;
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_LPD_CONTROL, &val, sizeof(val));
 }
 
 static int qcom_subpmic_set_lpd_uart_control(void *data, int val_in)
 {
 	int val = val_in;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_LPD_UART_CONTROL, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_LPD_UART_CONTROL, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_too_hot_limit(void *data, int val_in)
 {
 	int val = val_in;
 
-	mca_adsp_glink_write_prop(SUBPMIC_PROP_TOO_HOT_LIMIT, &val,
+	return mca_adsp_glink_write_prop(SUBPMIC_PROP_TOO_HOT_LIMIT, &val,
 				  sizeof(val));
-	return 0;
 }
 
 static int qcom_subpmic_set_ship_mode(void *data, bool en)
@@ -823,6 +804,16 @@ static struct platform_class_buckchg_ops g_qcom_buckchg_ops = {
 	.get_pack_tbat = qcom_subpmic_get_pack_tbat,
 };
 
+/* Serialize the requeue decision with stopping both self-rearming workers. */
+static void qcom_subpmic_queue_delayed(struct qcom_subpmic *sc,
+		struct delayed_work *work, unsigned long delay)
+{
+	spin_lock(&sc->notify_lock);
+	if (!sc->stopping)
+		queue_delayed_work(system_wq, work, delay);
+	spin_unlock(&sc->notify_lock);
+}
+
 static void qcom_subpmic_update_usb_type_work(struct work_struct *work)
 {
 	struct qcom_subpmic *sc = container_of(to_delayed_work(work),
@@ -888,11 +879,9 @@ static void qcom_subpmic_update_usb_type_work(struct work_struct *work)
 	return;
 
 retry:
-	queue_delayed_work(system_wq, &sc->update_usb_type_work,
+	qcom_subpmic_queue_delayed(sc, &sc->update_usb_type_work,
 			   msecs_to_jiffies(500));
 }
-
-static int qcom_subpmic_sync_cfg_work_count;
 
 static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 {
@@ -944,19 +933,22 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 	return;
 
 retry:
-	if (qcom_subpmic_sync_cfg_work_count++ < 0x3c)
-		queue_delayed_work(system_wq, &sc->sync_cfg_work,
+	if (sc->sync_retries < 0x3c) {
+		sc->sync_retries++;
+		qcom_subpmic_queue_delayed(sc, &sc->sync_cfg_work,
 				   msecs_to_jiffies(250));
+	}
 }
 
 static void qcom_subpmic_notify_change_work(struct work_struct *work)
 {
 	struct qcom_subpmic *sc =
 		container_of(work, struct qcom_subpmic, notify_change_work);
-	struct qcom_subpmic_notify_entry *entry, *tmp;
+	struct qcom_subpmic_notify_entry *entry;
 
 	spin_lock(&sc->notify_lock);
-	list_for_each_entry_safe(entry, tmp, &sc->notify_list, node) {
+	while (!list_empty(&sc->notify_list)) {
+		entry = list_first_entry(&sc->notify_list, struct qcom_subpmic_notify_entry, node);
 		list_del(&entry->node);
 		spin_unlock(&sc->notify_lock);
 
@@ -1019,8 +1011,8 @@ static void qcom_subpmic_sync_cb(void *priv)
 	mca_log_info("glink up\n");
 	mca_event_block_notify(MCA_EVENT_CHARGE_STATUS,
 			       SUBPMIC_RAW_CODE_GLINK_UP, NULL);
-	queue_delayed_work(system_wq, &sc->update_usb_type_work, 0);
-	queue_delayed_work(system_wq, &sc->sync_cfg_work, 0);
+	qcom_subpmic_queue_delayed(sc, &sc->update_usb_type_work, 0);
+	qcom_subpmic_queue_delayed(sc, &sc->sync_cfg_work, 0);
 }
 
 static void qcom_subpmic_queue_notify(struct qcom_subpmic *sc, int type,
@@ -1039,10 +1031,14 @@ static void qcom_subpmic_queue_notify(struct qcom_subpmic *sc, int type,
 		mca_log_err("recv enable boost notify: %d\n", val);
 
 	spin_lock(&sc->notify_lock);
+	if (sc->stopping) {
+		spin_unlock(&sc->notify_lock);
+		kfree(entry);
+		return;
+	}
 	list_add_tail(&entry->node, &sc->notify_list);
-	spin_unlock(&sc->notify_lock);
-
 	queue_work(system_wq, &sc->notify_change_work);
+	spin_unlock(&sc->notify_lock);
 }
 
 static void qcom_subpmic_report_uevent(const char *fmt, int val)
@@ -1059,24 +1055,30 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 				   void *priv)
 {
 	struct qcom_subpmic *sc = priv;
-	int *val = data;
+	int val = 0;
 
 	if (!sc)
+		return;
+	if (data && len >= sizeof(val))
+		memcpy(&val, data, sizeof(val));
+	else if (notify_type != SUBPMIC_NOTIFY_USB_TYPE &&
+		 notify_type != SUBPMIC_NOTIFY_CHARGE_TYPE &&
+		 notify_type != SUBPMIC_NOTIFY_PLATE_SHOCK)
 		return;
 
 	pm_wakeup_dev_event(sc->dev, 1000, true);
 
 	switch (notify_type) {
 	case SUBPMIC_NOTIFY_USB_TYPE:
-		queue_delayed_work(system_wq, &sc->update_usb_type_work, 0);
+		qcom_subpmic_queue_delayed(sc, &sc->update_usb_type_work, 0);
 		break;
 	case SUBPMIC_NOTIFY_CHARGE_TYPE:
 	case SUBPMIC_NOTIFY_ENABLE_BOOST:
 	case SUBPMIC_NOTIFY_PLATE_SHOCK:
-		qcom_subpmic_queue_notify(sc, notify_type, val ? *val : 0);
+		qcom_subpmic_queue_notify(sc, notify_type, val);
 		break;
 	case SUBPMIC_NOTIFY_LPD_STATUS:
-		sc->lpd_status = *val;
+		sc->lpd_status = val;
 		mca_log_err("recv adsp report lpd status: %d\n",
 			    sc->lpd_status);
 		qcom_subpmic_report_uevent("POWER_SUPPLY_MOISTURE_DET_STS=%d",
@@ -1086,7 +1088,7 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 				       &sc->lpd_status);
 		break;
 	case SUBPMIC_NOTIFY_CC_SHORT_VBUS:
-		sc->cc_short_vbus = *val;
+		sc->cc_short_vbus = val;
 		mca_log_err("recv cc short vbus notify: %d\n",
 			    sc->cc_short_vbus);
 		qcom_subpmic_report_uevent("POWER_SUPPLY_CC_SHORT_VBUS=%d",
@@ -1096,7 +1098,7 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 				       &sc->cc_short_vbus);
 		break;
 	case SUBPMIC_NOTIFY_PPS_PTF:
-		sc->pps_ptf = *val;
+		sc->pps_ptf = val;
 		mca_log_err("recv pps ptf notify: %d\n", sc->pps_ptf);
 		mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
 					  MCA_EVENT_PPS_PTF, sc->pps_ptf);
@@ -1107,24 +1109,24 @@ static void qcom_subpmic_notify_cb(u32 notify_type, void *data, u32 len,
 		if (sc->eu_model == 0)
 			break;
 		mca_log_err("recv bsinkpowersuspend change\n");
-		sc->sink_pwr_suspend = (u8)*val;
+		sc->sink_pwr_suspend = (u8)val;
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE,
 				       MCA_EVENT_SINK_PWR_SUSPEND_CHANGE,
 				       &sc->sink_pwr_suspend);
 		break;
 	case SUBPMIC_NOTIFY_CP_REVERT:
-		sc->cp_vbus_revert = *val;
+		sc->cp_vbus_revert = val;
 		mca_log_info("recv cp revert notify\n");
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
 				       MCA_EVENT_CP_REVERT_CHANGE,
 				       &sc->cp_vbus_revert);
 		break;
 	case SUBPMIC_NOTIFY_OTG_CP_CONFIG:
-		mca_log_info("recv otg cp config notify: %d\n", *val);
-		platform_class_cp_set_revchg(0, *val != 0);
+		mca_log_info("recv otg cp config notify: %d\n", val);
+		platform_class_cp_set_revchg(0, val != 0);
 		break;
 	case SUBPMIC_NOTIFY_SBU_LPD:
-		sc->sbu_lpd = *val;
+		sc->sbu_lpd = val;
 		mca_log_info("recv sbu_lpd: %d\n", sc->sbu_lpd);
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
 				       MCA_EVENT_SBU_LPD_CHANGE, &sc->sbu_lpd);
@@ -1235,8 +1237,7 @@ static int qcom_subpmic_probe(struct platform_device *pdev)
 	sc->dev = &pdev->dev;
 
 	if (!mca_get_hwid_info()) {
-		mca_log_err("%s parse dt fail\n", __func__);
-		return -ENOMEM;
+		return -EPROBE_DEFER;
 	}
 
 	qcom_subpmic_parse_dt(sc, pdev->dev.of_node);
@@ -1248,55 +1249,81 @@ static int qcom_subpmic_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&sc->sync_cfg_work, qcom_subpmic_sync_cfg_work);
 	INIT_WORK(&sc->notify_change_work, qcom_subpmic_notify_change_work);
 
+	rc = device_init_wakeup(sc->dev, true);
+	if (rc) {
+		device_set_wakeup_capable(sc->dev, false);
+		return rc;
+	}
+	platform_set_drvdata(pdev, sc);
+
 	sc->ship_mode_nb.notifier_call = qcom_subpmic_ship_mode;
 	sc->ship_mode_nb.priority = 255;
-	register_reboot_notifier(&sc->ship_mode_nb);
+	rc = register_reboot_notifier(&sc->ship_mode_nb);
+	if (rc)
+		goto disable_wakeup;
 
 	sc->shutdown_nb.notifier_call = qcom_subpmic_shutdown_cb;
 	sc->shutdown_nb.priority = 255;
-	register_reboot_notifier(&sc->shutdown_nb);
-
-	device_set_wakeup_capable(sc->dev, true);
-	device_wakeup_enable(sc->dev);
-	platform_set_drvdata(pdev, sc);
+	rc = register_reboot_notifier(&sc->shutdown_nb);
+	if (rc)
+		goto release_ship;
 
 	rc = platform_bc12_class_ops_register(0, &g_qcom_pmic_bc12_ops, sc);
-	if (rc) {
-		mca_log_err("%s register protocol ops fail\n", __func__);
-		goto err;
-	}
-
+	if (rc)
+		goto release_shutdown;
 	rc = protocol_class_qc_register_ops(0, &g_adsp_qc_ops, sc);
-	if (rc) {
-		mca_log_err("%s register qc ops fail\n", __func__);
-		goto err;
-	}
-
+	if (rc)
+		goto release_bc12;
 	rc = platform_class_buckchg_ops_register(0, sc, &g_qcom_buckchg_ops);
-	if (rc) {
-		mca_log_err("%s register buckchg ops fail\n", __func__);
-		goto err;
-	}
-
+	if (rc)
+		goto release_qc;
 	rc = mca_adsp_glink_resister_ops(&g_qcom_subpmic_glink_cb, sc);
-	if (rc) {
-		mca_log_err("%s register glink ops fail\n", __func__);
-		goto err;
-	}
+	if (rc)
+		goto release_buck;
 
-	queue_delayed_work(system_wq, &sc->update_usb_type_work, 0);
-	queue_delayed_work(system_wq, &sc->sync_cfg_work, msecs_to_jiffies(25));
-	mca_log_err("probe ok\n");
+	qcom_subpmic_queue_delayed(sc, &sc->update_usb_type_work, 0);
+	qcom_subpmic_queue_delayed(sc, &sc->sync_cfg_work, msecs_to_jiffies(25));
 	return 0;
 
-err:
-	unregister_reboot_notifier(&sc->ship_mode_nb);
+release_buck:
+	platform_class_buckchg_ops_unregister(0, sc, &g_qcom_buckchg_ops);
+release_qc:
+	protocol_class_qc_unregister_ops(0, &g_adsp_qc_ops, sc);
+release_bc12:
+	platform_bc12_class_ops_unregister(0, &g_qcom_pmic_bc12_ops, sc);
+release_shutdown:
 	unregister_reboot_notifier(&sc->shutdown_nb);
+release_ship:
+	unregister_reboot_notifier(&sc->ship_mode_nb);
+disable_wakeup:
+	device_init_wakeup(sc->dev, false);
 	return rc;
 }
 
 static int qcom_subpmic_remove(struct platform_device *pdev)
 {
+	struct qcom_subpmic *sc = platform_get_drvdata(pdev);
+	struct qcom_subpmic_notify_entry *entry, *next;
+
+	spin_lock(&sc->notify_lock);
+	sc->stopping = true;
+	spin_unlock(&sc->notify_lock);
+	mca_adsp_glink_unregister_ops(&g_qcom_subpmic_glink_cb, sc);
+	unregister_reboot_notifier(&sc->shutdown_nb);
+	unregister_reboot_notifier(&sc->ship_mode_nb);
+
+	cancel_delayed_work_sync(&sc->update_usb_type_work);
+	cancel_delayed_work_sync(&sc->sync_cfg_work);
+	cancel_work_sync(&sc->notify_change_work);
+	list_for_each_entry_safe(entry, next, &sc->notify_list, node) {
+		list_del(&entry->node);
+		kfree(entry);
+	}
+
+	platform_class_buckchg_ops_unregister(0, sc, &g_qcom_buckchg_ops);
+	protocol_class_qc_unregister_ops(0, &g_adsp_qc_ops, sc);
+	platform_bc12_class_ops_unregister(0, &g_qcom_pmic_bc12_ops, sc);
+	device_init_wakeup(sc->dev, false);
 	return 0;
 }
 

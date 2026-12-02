@@ -17,6 +17,7 @@
  *
  */
 #include <linux/module.h>
+#include <mca/common/mca_callback_registry.h>
 #include <linux/stat.h>
 #include <linux/init.h>
 #include <linux/ctype.h>
@@ -38,7 +39,6 @@
 #define MCA_LOG_TAG "protocol_pd_class"
 #endif
 
-#define protocol_class_pd_invalid_ops(temp, name) (!temp || !temp->ops || !temp->ops->name)
 #define MCA_PPS_MAX_VOL_10V 10000
 
 enum mca_apdo_max {
@@ -55,12 +55,7 @@ enum mca_apdo_max {
 	MCA_APDO_MAX_INVALID = 67,
 };
 
-struct protocol_class_pd_ops_data {
-	void *data;
-	struct protocol_class_pd_ops *ops;
-};
-
-static struct protocol_class_pd_ops_data g_protocol_pd_data[TYPEC_PORT_MAX];
+DEFINE_MCA_CALLBACK_REGISTRY(pd_callbacks, TYPEC_PORT_MAX);
 static unsigned int g_cur_port;
 static struct notifier_block g_pd_class_ntf;
 static int device_max_power;
@@ -68,599 +63,738 @@ static int support_mode;
 
 static int protocol_class_pps_get_pwr_cap(void *data, struct adapter_power_cap_info *pwr_cap);
 
-static struct protocol_class_pd_ops_data *protocol_class_pd_get_ops_data(unsigned int port_num)
-{
-	if (port_num >= TYPEC_PORT_MAX || !g_protocol_pd_data[port_num].ops)
-		return NULL;
-
-	return &g_protocol_pd_data[port_num];
-}
-
 int protocol_class_pd_get_pps_max_power(unsigned int port_num, unsigned int *max_power)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_pps_get_max_power))
-		return -1;
-
-	return temp_data->ops->protocol_pd_pps_get_max_power(max_power, temp_data->data);
+	if (ops && ops->protocol_pd_pps_get_max_power)
+		ret = ops->protocol_pd_pps_get_max_power(max_power, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_max_power);
 
 int protocol_class_pd_set_pps_pdo_select(unsigned int port_num, int volt, int curr)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_pps_pdo_select))
-		return -1;
-
-	return temp_data->ops->protocol_pd_pps_pdo_select(volt, curr, temp_data->data);
+	if (ops && ops->protocol_pd_pps_pdo_select)
+		ret = ops->protocol_pd_pps_pdo_select(volt, curr, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pps_pdo_select);
 
 int protocol_class_pd_get_pps_ptf(unsigned int port_num, int *pps_ptf)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_ptf))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pps_ptf(pps_ptf, temp_data->data);
+	if (ops && ops->protocol_pd_get_pps_ptf)
+		ret = ops->protocol_pd_get_pps_ptf(pps_ptf, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_ptf);
 
 int protocol_class_pd_set_fixed_volt(unsigned int port_num, int volt)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_fixed_pdo_set_vol))
-		return -1;
-
-	return temp_data->ops->protocol_pd_fixed_pdo_set_vol(volt, temp_data->data);
+	if (ops && ops->protocol_pd_fixed_pdo_set_vol)
+		ret = ops->protocol_pd_fixed_pdo_set_vol(volt, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_fixed_volt);
 
 int protocol_class_pd_set_gear_shift(unsigned int port_num, int gear_shift)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_gear_shift))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_gear_shift(gear_shift, temp_data->data);
+	if (ops && ops->protocol_pd_set_gear_shift)
+		ret = ops->protocol_pd_set_gear_shift(gear_shift, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_gear_shift);
 
 int protocol_class_pd_set_pps_max_cur(unsigned int port_num, unsigned int curr)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pps_max_cur))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pps_max_cur(curr, temp_data->data);
+	if (ops && ops->protocol_pd_set_pps_max_cur)
+		ret = ops->protocol_pd_set_pps_max_cur(curr, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pps_max_cur);
 
 int protocol_class_pd_get_pps_max_cur(unsigned int port_num, unsigned int *curr)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_max_cur))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pps_max_cur(curr, temp_data->data);
+	if (ops && ops->protocol_pd_get_pps_max_cur)
+		ret = ops->protocol_pd_get_pps_max_cur(curr, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_max_cur);
 
 int protocol_class_pd_get_pps_status(unsigned int port_num, int *volt, int *curr)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_status))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pps_status(volt, curr, temp_data->data);
+	if (ops && ops->protocol_pd_get_pps_status)
+		ret = ops->protocol_pd_get_pps_status(volt, curr, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_status);
 
 int protocol_class_pd_set_pd_active(unsigned int port_num, int pd_active)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pd_active))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pd_active(pd_active, temp_data->data);
+	if (ops && ops->protocol_pd_set_pd_active)
+		ret = ops->protocol_pd_set_pd_active(pd_active, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pd_active);
 
 int protocol_class_pd_get_pd_active(unsigned int port_num, int *pd_active)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pd_active))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pd_active(pd_active, temp_data->data);
+	if (ops && ops->protocol_pd_get_pd_active)
+		ret = ops->protocol_pd_get_pd_active(pd_active, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pd_active);
 
 int protocol_class_pd_set_pps_min_volt(unsigned int port_num, unsigned int volt)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pps_min_volt))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pps_min_volt(volt, temp_data->data);
+	if (ops && ops->protocol_pd_set_pps_min_volt)
+		ret = ops->protocol_pd_set_pps_min_volt(volt, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pps_min_volt);
 
 int protocol_class_pd_get_pps_min_volt(unsigned int port_num, unsigned int *volt)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_min_volt))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pps_min_volt(volt, temp_data->data);
+	if (ops && ops->protocol_pd_get_pps_min_volt)
+		ret = ops->protocol_pd_get_pps_min_volt(volt, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_min_volt);
 
 int protocol_class_pd_set_pps_max_volt(unsigned int port_num, unsigned int volt)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pps_max_volt))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pps_max_volt(volt, temp_data->data);
+	if (ops && ops->protocol_pd_set_pps_max_volt)
+		ret = ops->protocol_pd_set_pps_max_volt(volt, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pps_max_volt);
 
 int protocol_class_pd_get_pps_max_volt(unsigned int port_num, unsigned int *volt)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_max_volt))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pps_max_volt(volt, temp_data->data);
+	if (ops && ops->protocol_pd_get_pps_max_volt)
+		ret = ops->protocol_pd_get_pps_max_volt(volt, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_max_volt);
 
 int protocol_class_pd_set_pps_apdo_max(unsigned int port_num, unsigned int apdo_max)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pps_apdo_max))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pps_apdo_max(apdo_max, temp_data->data);
+	if (ops && ops->protocol_pd_set_pps_apdo_max)
+		ret = ops->protocol_pd_set_pps_apdo_max(apdo_max, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pps_apdo_max);
 
 int protocol_class_pd_get_pps_apdo_max(unsigned int port_num, unsigned int *apdo_max)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pps_apdo_max))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pps_apdo_max(apdo_max, temp_data->data);
+	if (ops && ops->protocol_pd_get_pps_apdo_max)
+		ret = ops->protocol_pd_get_pps_apdo_max(apdo_max, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pps_apdo_max);
 
 int protocol_class_pd_get_pd_type(unsigned int port_num, int *type)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pd_type))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pd_type(type, temp_data->data);
+	if (ops && ops->protocol_pd_get_pd_type)
+		ret = ops->protocol_pd_get_pd_type(type, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pd_type);
 
 int protocol_class_pd_set_typec_mode(unsigned int port_num, int typec_mode)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_typec_mode))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_typec_mode(typec_mode, temp_data->data);
+	if (ops && ops->protocol_pd_set_typec_mode)
+		ret = ops->protocol_pd_set_typec_mode(typec_mode, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_typec_mode);
 
 int protocol_class_pd_get_typec_mode(unsigned int port_num, int *typec_mode)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_typec_mode))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_typec_mode(typec_mode, temp_data->data);
+	if (ops && ops->protocol_pd_get_typec_mode)
+		ret = ops->protocol_pd_get_typec_mode(typec_mode, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_typec_mode);
 
 int protocol_class_pd_get_typec_cc_orientation(unsigned int port_num, int *cc_orientation)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_typec_cc_orientation))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_typec_cc_orientation(cc_orientation, temp_data->data);
+	if (ops && ops->protocol_pd_get_typec_cc_orientation)
+		ret = ops->protocol_pd_get_typec_cc_orientation(cc_orientation, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_typec_cc_orientation);
 
 int protocol_class_pd_set_typec_cc_orientation(unsigned int port_num, int cc_orientation)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_typec_cc_orientation))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_typec_cc_orientation(cc_orientation, temp_data->data);
+	if (ops && ops->protocol_pd_set_typec_cc_orientation)
+		ret = ops->protocol_pd_set_typec_cc_orientation(cc_orientation, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_typec_cc_orientation);
 
 int protocol_class_pd_set_pd_in_hard_reset(unsigned int port_num, int in_hard_reset)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_in_hard_reset))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_in_hard_reset(in_hard_reset, temp_data->data);
+	if (ops && ops->protocol_pd_set_in_hard_reset)
+		ret = ops->protocol_pd_set_in_hard_reset(in_hard_reset, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pd_in_hard_reset);
 
 int protocol_class_pd_get_pd_in_hard_reset(unsigned int port_num, int *in_hard_reset)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_in_hard_reset))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_in_hard_reset(in_hard_reset, temp_data->data);
+	if (ops && ops->protocol_pd_get_in_hard_reset)
+		ret = ops->protocol_pd_get_in_hard_reset(in_hard_reset, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pd_in_hard_reset);
 
 int protocol_class_pd_set_usb_suspend_supported(unsigned int port_num, int supported)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_usb_suspend_supported))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_usb_suspend_supported(supported, temp_data->data);
+	if (ops && ops->protocol_pd_set_usb_suspend_supported)
+		ret = ops->protocol_pd_set_usb_suspend_supported(supported, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_usb_suspend_supported);
 
 int protocol_class_pd_get_usb_suspend_supported(unsigned int port_num, int *supported)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_usb_suspend_supported))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_usb_suspend_supported(supported, temp_data->data);
+	if (ops && ops->protocol_pd_get_usb_suspend_supported)
+		ret = ops->protocol_pd_get_usb_suspend_supported(supported, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_usb_suspend_supported);
 
 int protocol_class_pd_set_pd_typec_accessory_mode(unsigned int port_num, int typec_accessory_mode)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pd_typec_accessory_mode))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pd_typec_accessory_mode(typec_accessory_mode,
-		temp_data->data);
+	if (ops && ops->protocol_pd_set_pd_typec_accessory_mode)
+		ret = ops->protocol_pd_set_pd_typec_accessory_mode(typec_accessory_mode, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pd_typec_accessory_mode);
 
 int protocol_class_pd_get_pd_typec_accessory_mode(unsigned int port_num, int *typec_accessory_mode)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pd_typec_accessory_mode))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pd_typec_accessory_mode(typec_accessory_mode,
-		temp_data->data);
+	if (ops && ops->protocol_pd_get_pd_typec_accessory_mode)
+		ret = ops->protocol_pd_get_pd_typec_accessory_mode(typec_accessory_mode, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pd_typec_accessory_mode);
 
 int protocol_class_pd_get_cap(unsigned int port_num, int cap_type, struct adapter_power_cap *tacap)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_cap))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_cap(cap_type, tacap, temp_data->data);
+	if (ops && ops->protocol_pd_get_cap)
+		ret = ops->protocol_pd_get_cap(cap_type, tacap, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_cap);
 
 int protocol_class_pd_get_adapter_id(unsigned int port_num, unsigned int *adapter_id)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_adapter_id))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_adapter_id(adapter_id, temp_data->data);
+	if (ops && ops->protocol_pd_get_adapter_id)
+		ret = ops->protocol_pd_get_adapter_id(adapter_id, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_adapter_id);
 
 int protocol_class_pd_get_adapter_svid(unsigned int port_num, unsigned int *adapter_svid)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_adapter_svid))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_adapter_svid(adapter_svid, temp_data->data);
+	if (ops && ops->protocol_pd_get_adapter_svid)
+		ret = ops->protocol_pd_get_adapter_svid(adapter_svid, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_adapter_svid);
 
 int protocol_class_pd_request_vdm_cmd(unsigned int port_num, enum uvdm_state cmd,
 	unsigned int *data, unsigned int data_len)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_request_vdm_cmd))
-		return -1;
-
-	return temp_data->ops->protocol_pd_request_vdm_cmd(cmd, data, data_len, temp_data->data);
+	if (ops && ops->protocol_pd_request_vdm_cmd)
+		ret = ops->protocol_pd_request_vdm_cmd(cmd, data, data_len, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_request_vdm_cmd);
 
 int protocol_class_pd_get_vdm_cmd(unsigned int port_num, int *cmd, struct usbpd_vdm_data *vdm_data)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_vdm_cmd))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_vdm_cmd(cmd, vdm_data, temp_data->data);
+	if (ops && ops->protocol_pd_get_vdm_cmd)
+		ret = ops->protocol_pd_get_vdm_cmd(cmd, vdm_data, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_vdm_cmd);
 
 int protocol_class_pd_get_power_role(unsigned int port_num, unsigned char *pr)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_power_role))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_power_role(pr, temp_data->data);
+	if (ops && ops->protocol_pd_get_power_role)
+		ret = ops->protocol_pd_get_power_role(pr, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_power_role);
 
 int protocol_class_pd_get_data_role(unsigned int port_num, unsigned char *pr)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_data_role))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_data_role(pr, temp_data->data);
+	if (ops && ops->protocol_pd_get_data_role)
+		ret = ops->protocol_pd_get_data_role(pr, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_data_role);
 
 int protocol_class_pd_get_current_state(unsigned int port_num, char *current_state, int len)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_current_state))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_current_state(current_state, len, temp_data->data);
+	if (ops && ops->protocol_pd_get_current_state)
+		ret = ops->protocol_pd_get_current_state(current_state, len, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_current_state);
 
 int protocol_class_pd_get_pdos(unsigned int port_num, struct pd_pdo *pdos, int count)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pdos))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pdos(pdos, count, temp_data->data);
+	if (ops && ops->protocol_pd_get_pdos)
+		ret = ops->protocol_pd_get_pdos(pdos, count, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pdos);
 
 int protocol_class_pd_set_verify_process(unsigned int port_num, int verify_process)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_verify_process))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_verify_process(verify_process, temp_data->data);
+	if (ops && ops->protocol_pd_set_verify_process)
+		ret = ops->protocol_pd_set_verify_process(verify_process, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_verify_process);
 
 int protocol_class_pd_get_verify_process(unsigned int port_num, int *verify_process)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_verify_process))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_verify_process(verify_process, temp_data->data);
+	if (ops && ops->protocol_pd_get_verify_process)
+		ret = ops->protocol_pd_get_verify_process(verify_process, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_verify_process);
 
 int protocol_class_pd_set_pd_verifed(unsigned int port_num, int pd_verifed)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pd_verifed))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_pd_verifed(pd_verifed, temp_data->data);
+	if (ops && ops->protocol_pd_set_pd_verifed)
+		ret = ops->protocol_pd_set_pd_verifed(pd_verifed, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pd_verifed);
 
 int protocol_class_pd_get_pd_verifed(unsigned int port_num, int *pd_verifed)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_pd_verifed))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_pd_verifed(pd_verifed, temp_data->data);
+	if (ops && ops->protocol_pd_get_pd_verifed)
+		ret = ops->protocol_pd_get_pd_verifed(pd_verifed, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pd_verifed);
 
 int protocol_class_pd_get_has_dp(unsigned int port_num, bool *has_dp)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_has_dp))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_has_dp(has_dp, temp_data->data);
+	if (ops && ops->protocol_pd_get_has_dp)
+		ret = ops->protocol_pd_get_has_dp(has_dp, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_has_dp);
 
 int protocol_class_pd_get_cid_status(unsigned int port_num, bool *status)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_cid_status))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_cid_status(status, temp_data->data);
+	if (ops && ops->protocol_pd_get_cid_status)
+		ret = ops->protocol_pd_get_cid_status(status, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_cid_status);
 
 int protocol_class_pd_get_otg_plugin_status(unsigned int port_num, bool *status)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_otg_plugin_status))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_otg_plugin_status(status, temp_data->data);
+	if (ops && ops->protocol_pd_get_otg_plugin_status)
+		ret = ops->protocol_pd_get_otg_plugin_status(status, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_otg_plugin_status);
 
 int protocol_class_pd_set_cc_toggle(unsigned int port_num, bool en)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_cc_toggle))
-		return -1;
-
-	return temp_data->ops->protocol_pd_set_cc_toggle(en, temp_data->data);
-
+	if (ops && ops->protocol_pd_set_cc_toggle)
+		ret = ops->protocol_pd_set_cc_toggle(en, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_set_cc_toggle);
 
 int protocol_class_pd_get_cc_toggle(unsigned int port_num, bool *en)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_cc_toggle))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_cc_toggle(en, temp_data->data);
+	if (ops && ops->protocol_pd_get_cc_toggle)
+		ret = ops->protocol_pd_get_cc_toggle(en, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_cc_toggle);
 
 int protocol_class_pd_get_snk_src_mode(unsigned int port_num, int *snk_src_mode)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_snk_src_mode))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_snk_src_mode(snk_src_mode, temp_data->data);
+	if (ops && ops->protocol_pd_get_snk_src_mode)
+		ret = ops->protocol_pd_get_snk_src_mode(snk_src_mode, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_snk_src_mode);
 
 int protocol_class_pd_get_cc_status(unsigned int port_num, bool *status)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_cc_status))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_cc_status(status, temp_data->data);
+	if (ops && ops->protocol_pd_get_cc_status)
+		ret = ops->protocol_pd_get_cc_status(status, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_cc_status);
 
 int protocol_class_pd_get_cc_short_vbus(unsigned int port_num, int *cc_short_vbus)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_cc_short_vbus))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_cc_short_vbus(cc_short_vbus, temp_data->data);
+	if (ops && ops->protocol_pd_get_cc_short_vbus)
+		ret = ops->protocol_pd_get_cc_short_vbus(cc_short_vbus, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_cc_short_vbus);
 
 int protocol_class_pd_get_suspend_support_status(unsigned int port_num, bool *pdsuspendsupported)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_suspend_support_status))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_suspend_support_status(pdsuspendsupported, temp_data->data);
+	if (ops && ops->protocol_pd_get_suspend_support_status)
+		ret = ops->protocol_pd_get_suspend_support_status(pdsuspendsupported, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_suspend_support_status);
 
 int protocol_class_pd_get_zimi_cypress_flag(unsigned int port_num, int *zimi_cypress_flag)
 {
-	struct protocol_class_pd_ops_data *temp_data = protocol_class_pd_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_pd_ops *ops =
+		mca_callback_get(&pd_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_pd_invalid_ops(temp_data, protocol_pd_get_zimi_cypress_flag))
-		return -1;
-
-	return temp_data->ops->protocol_pd_get_zimi_cypress_flag(zimi_cypress_flag, temp_data->data);
+	if (ops && ops->protocol_pd_get_zimi_cypress_flag)
+		ret = ops->protocol_pd_get_zimi_cypress_flag(zimi_cypress_flag, ref.data);
+	mca_callback_put(&pd_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_pd_get_zimi_cypress_flag);
 
 int protocol_class_pd_get_port_num(void)
 {
-	return g_cur_port;
+	return READ_ONCE(g_cur_port);
 }
 EXPORT_SYMBOL(protocol_class_pd_get_port_num);
 
 int protocol_class_pd_register_ops(unsigned int port_num, struct protocol_class_pd_ops *ops, void *data)
 {
-	if (port_num >= TYPEC_PORT_MAX || !ops)
-		return -1;
-
-	g_protocol_pd_data[port_num].ops = ops;
-	g_protocol_pd_data[port_num].data = data;
-
-	return 0;
+	return mca_callback_register(&pd_callbacks, port_num, ops, data);
 }
 EXPORT_SYMBOL(protocol_class_pd_register_ops);
 
+int protocol_class_pd_unregister_ops(unsigned int port_num, struct protocol_class_pd_ops *ops, void *data)
+{
+	return mca_callback_unregister(&pd_callbacks, port_num, ops, data);
+}
+EXPORT_SYMBOL_GPL(protocol_class_pd_unregister_ops);
+
 static int protocol_class_pd_set_adapter_verified(void *data, int verified)
 {
-	return protocol_class_pd_set_pd_verifed(g_cur_port, verified);
+	return protocol_class_pd_set_pd_verifed(READ_ONCE(g_cur_port), verified);
 }
 
 static int protocol_class_pd_get_adapter_verified(void *data, int *verified)
 {
-	return protocol_class_pd_get_pd_verifed(g_cur_port, verified);
+	return protocol_class_pd_get_pd_verifed(READ_ONCE(g_cur_port), verified);
 }
 
 static int protocol_class_pd_get_adapter_type(void *data, int *type)
 {
-	return protocol_class_pd_get_pd_type(g_cur_port, type);
+	return protocol_class_pd_get_pd_type(READ_ONCE(g_cur_port), type);
 }
 
 static int protocol_class_pd_get_max_power(void *data, unsigned int *max_power)
@@ -673,7 +807,7 @@ static int protocol_class_pd_get_pwr_cap(void *data, struct adapter_power_cap_in
 	struct pd_pdo pdos[PROTOCOL_PD_MAX_PDO_NUMS] = { 0 };
 	int i, ret;
 
-	ret = protocol_class_pd_get_pdos(g_cur_port, pdos, PROTOCOL_PD_MAX_PDO_NUMS);
+	ret = protocol_class_pd_get_pdos(READ_ONCE(g_cur_port), pdos, PROTOCOL_PD_MAX_PDO_NUMS);
 	if (ret)
 		return -1;
 
@@ -729,7 +863,7 @@ static int protocol_class_pps_adapter_get_max_power(void *data, unsigned int *ma
 	bool is_eu_model = 0;
 
 	*max_power = 0;
-	protocol_class_pd_get_pd_type(g_cur_port, &type);
+	protocol_class_pd_get_pd_type(READ_ONCE(g_cur_port), &type);
 	if (type != XM_CHARGER_TYPE_PPS && type != XM_CHARGER_TYPE_PD_VERIFY)
 		return 0;
 
@@ -783,7 +917,7 @@ static int protocol_class_pps_adapter_get_pwr_max_power(void *data,
 	int i = 0;
 
 	*max_power = 0;
-	protocol_class_pd_get_pd_type(g_cur_port, &type);
+	protocol_class_pd_get_pd_type(READ_ONCE(g_cur_port), &type);
 	if (type != XM_CHARGER_TYPE_PPS && type != XM_CHARGER_TYPE_PD_VERIFY)
 		return 0;
 
@@ -805,7 +939,7 @@ static int protocol_class_pps_get_pwr_cap(void *data, struct adapter_power_cap_i
 	struct pd_pdo pdos[PROTOCOL_PD_MAX_PDO_NUMS] = { 0 };
 	int i, ret;
 
-	ret = protocol_class_pd_get_pdos(g_cur_port, pdos, PROTOCOL_PD_MAX_PDO_NUMS);
+	ret = protocol_class_pd_get_pdos(READ_ONCE(g_cur_port), pdos, PROTOCOL_PD_MAX_PDO_NUMS);
 	if (ret)
 		return -1;
 
@@ -829,17 +963,17 @@ static int protocol_class_pps_get_pwr_cap(void *data, struct adapter_power_cap_i
 
 static int protocol_class_pps_set_volt_and_curr(void *data, int volt, int curr)
 {
-	return protocol_class_pd_set_pps_pdo_select(g_cur_port, volt, curr);
+	return protocol_class_pd_set_pps_pdo_select(READ_ONCE(g_cur_port), volt, curr);
 }
 
 static int protocol_class_pps_get_pps_ptf(void *data, int *pps_ptf)
 {
-	return protocol_class_pd_get_pps_ptf(g_cur_port, pps_ptf);
+	return protocol_class_pd_get_pps_ptf(READ_ONCE(g_cur_port), pps_ptf);
 }
 
 static int protocol_class_pps_get_volt_and_curr(void *data, int *volt, int *curr)
 {
-	return protocol_class_pd_get_pps_status(g_cur_port, volt, curr);
+	return protocol_class_pd_get_pps_status(READ_ONCE(g_cur_port), volt, curr);
 }
 
 struct adapter_protocol_class_ops g_protocol_pd_ops = {
@@ -880,8 +1014,8 @@ static unsigned int protocol_pd_update_port_num(void)
 
 static int protocol_pd_notify_cb(struct notifier_block *nb, unsigned long action, void *data)
 {
-	g_cur_port = protocol_pd_update_port_num();
-	mca_log_info("cur active port %d\n", g_cur_port);
+	WRITE_ONCE(g_cur_port, protocol_pd_update_port_num());
+	mca_log_info("cur active port %d\n", READ_ONCE(g_cur_port));
 
 	return NOTIFY_OK;
 }
@@ -932,9 +1066,9 @@ static ssize_t pd_class_sysfs_show(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case PD_PROP_CC_ORIENTATION:
-		protocol_class_pd_get_typec_cc_orientation(g_cur_port, &val);
+		protocol_class_pd_get_typec_cc_orientation(READ_ONCE(g_cur_port), &val);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
-		mca_log_info("cur typec port = %d, cc_orientation = %d\n", g_cur_port, val);
+		mca_log_info("cur typec port = %d, cc_orientation = %d\n", READ_ONCE(g_cur_port), val);
 		break;
 	case PD_PROP_APDO_MAX:
 		protocol_class_pps_adapter_get_max_power(NULL, (unsigned int *)(&val));
@@ -942,12 +1076,12 @@ static ssize_t pd_class_sysfs_show(struct device *dev,
 		mca_log_err("read apdo_max: %d\n", val);
 		break;
 	case PD_PROP_HAS_DP:
-		protocol_class_pd_get_has_dp(g_cur_port, (bool *)(&val));
+		protocol_class_pd_get_has_dp(READ_ONCE(g_cur_port), (bool *)(&val));
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		mca_log_err("read has_dp: %d\n", val);
 		break;
 	case PD_PROP_CID_STATUS:
-		protocol_class_pd_get_cid_status(g_cur_port, (bool *)(&val));
+		protocol_class_pd_get_cid_status(READ_ONCE(g_cur_port), (bool *)(&val));
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case PD_PROP_OTG_UI_SUPPORT:
@@ -955,23 +1089,23 @@ static ssize_t pd_class_sysfs_show(struct device *dev,
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case PD_PROP_CC_TOGGLE:
-		protocol_class_pd_get_cc_toggle(g_cur_port, (bool *)(&val));
+		protocol_class_pd_get_cc_toggle(READ_ONCE(g_cur_port), (bool *)(&val));
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case PD_PROP_CC_SHORT_VBUS:
-		protocol_class_pd_get_cc_short_vbus(g_cur_port, &val);
+		protocol_class_pd_get_cc_short_vbus(READ_ONCE(g_cur_port), &val);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case PD_PROP_PPS_PTF:
-		protocol_class_pd_get_pd_type(g_cur_port, &type);
+		protocol_class_pd_get_pd_type(READ_ONCE(g_cur_port), &type);
 		if (type == XM_CHARGER_TYPE_PPS || type == XM_CHARGER_TYPE_PD_VERIFY) {
-			protocol_class_pd_get_pps_ptf(g_cur_port, &val);
+			protocol_class_pd_get_pps_ptf(READ_ONCE(g_cur_port), &val);
 		}
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		mca_log_err("read buf: %d\n", val);
 		break;
 	case PD_PROP_TYPEC_MODE:
-		protocol_class_pd_get_typec_mode(g_cur_port, &val);
+		protocol_class_pd_get_typec_mode(READ_ONCE(g_cur_port), &val);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	default:
@@ -995,7 +1129,7 @@ static ssize_t pd_class_sysfs_store(struct device *dev,
 	case PD_PROP_CC_TOGGLE:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
-		protocol_class_pd_set_cc_toggle(g_cur_port, val);
+		protocol_class_pd_set_cc_toggle(READ_ONCE(g_cur_port), val);
 		break;
 	case PD_PROP_PPS_PTF:
 		break;
@@ -1014,30 +1148,46 @@ static int protocol_pd_class_probe(struct platform_device *pdev)
 {
 	int ret;
 
-	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_PD, &g_protocol_pd_ops, NULL);
+	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_PD, &g_protocol_pd_ops, pdev);
 	if (ret)
 		return ret;
-	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_PPS, &g_protocol_pps_ops, NULL);
+	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_PPS, &g_protocol_pps_ops, pdev);
 	if (ret)
-		return ret;
+		goto release_pd;
 
 	mca_parse_dts_u32(pdev->dev.of_node, "max_power", &device_max_power, 0);
 	mca_parse_dts_u32(pdev->dev.of_node, "support_mode", &support_mode, 0);
+	WRITE_ONCE(g_cur_port, TYPEC_PORT_0);
 
 	g_pd_class_ntf.notifier_call = protocol_pd_notify_cb;
 	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_TYPEC_PORT_STATUS, &g_pd_class_ntf);
-	if (ret)
-		return -EPROBE_DEFER;
+	if (ret) {
+		ret = -EPROBE_DEFER;
+		goto release_pps;
+	}
+	ret = pd_sysfs_create_files();
+	if (ret) {
+		if (ret == -ENODEV)
+			ret = -EPROBE_DEFER;
+		goto release_notifier;
+	}
+	return 0;
 
-	g_cur_port = 0;
-
-	pd_sysfs_create_files();
-	mca_log_err("probe ok\n");
+release_notifier:
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_TYPEC_PORT_STATUS, &g_pd_class_ntf);
+release_pps:
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_PPS, &g_protocol_pps_ops, pdev);
+release_pd:
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_PD, &g_protocol_pd_ops, pdev);
 	return ret;
 }
 
 static int protocol_pd_class_remove(struct platform_device *pdev)
 {
+	mca_sysfs_remove_files(SYSFS_DEV_3, pd_class_sysfs_field_tbl, PD_SYSFS_ATTRS_SIZE);
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_TYPEC_PORT_STATUS, &g_pd_class_ntf);
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_PPS, &g_protocol_pps_ops, pdev);
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_PD, &g_protocol_pd_ops, pdev);
 	return 0;
 }
 
@@ -1072,7 +1222,6 @@ static void __exit protocol_pd_class_exit(void)
 	platform_driver_unregister(&protocol_pd_class_driver);
 }
 module_exit(protocol_pd_class_exit);
-
 
 MODULE_DESCRIPTION("protocol pd class");
 MODULE_AUTHOR("liyuze1@xiaomi.com");

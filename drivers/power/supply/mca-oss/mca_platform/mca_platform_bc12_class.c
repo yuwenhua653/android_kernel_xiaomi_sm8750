@@ -17,6 +17,7 @@
  *
  */
 #include <linux/module.h>
+#include <mca/common/mca_callback_registry.h>
 #include <linux/stat.h>
 #include <linux/init.h>
 #include <linux/ctype.h>
@@ -33,61 +34,53 @@
 #define MCA_LOG_TAG "platform_bc12_class"
 #endif
 
-struct platform_class_bc12_ops_data {
-	struct platform_bc12_class_ops *ops;
-	void *data;
-};
-
 struct platform_class_bc12_info {
 	struct device *dev;
 	bool support_multi_bc12;
 };
 
-static struct platform_class_bc12_ops_data g_bc12_ops_data[BC12_MAX_ROLE];
+DEFINE_MCA_CALLBACK_REGISTRY(bc12_callbacks, BC12_MAX_ROLE);
 
 int platform_bc12_class_ops_register(unsigned int role,
 				     struct platform_bc12_class_ops *ops,
 				     void *data)
 {
-	if (!ops || role >= BC12_MAX_ROLE)
-		return -1;
-
-	g_bc12_ops_data[role].data = data;
-	g_bc12_ops_data[role].ops = ops;
-
-	return 0;
+	return mca_callback_register(&bc12_callbacks, role, ops, data);
 }
 EXPORT_SYMBOL(platform_bc12_class_ops_register);
 
-static struct platform_class_bc12_ops_data *
-platform_class_bc12_get_ops_data(unsigned int role)
+int platform_bc12_class_ops_unregister(unsigned int role,
+				     struct platform_bc12_class_ops *ops,
+				     void *data)
 {
-	if (role >= BC12_MAX_ROLE)
-		return NULL;
-
-	return &g_bc12_ops_data[role];
+	return mca_callback_unregister(&bc12_callbacks, role, ops, data);
 }
+EXPORT_SYMBOL_GPL(platform_bc12_class_ops_unregister);
 
 static int platform_class_bc12_ops_det_en(unsigned int role, int en)
 {
-	struct platform_class_bc12_ops_data *temp_data =
-		platform_class_bc12_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_bc12_class_ops *ops =
+		mca_callback_get(&bc12_callbacks, role, &ref);
+	int ret = -1;
 
-	if (!temp_data || !temp_data->ops || !temp_data->ops->bc12_det_en)
-		return -1;
-
-	return temp_data->ops->bc12_det_en(en, temp_data->data);
+	if (ops && ops->bc12_det_en)
+		ret = ops->bc12_det_en(en, ref.data);
+	mca_callback_put(&bc12_callbacks, &ref);
+	return ret;
 }
 
 static int platform_class_bc12_ops_get_chg_type(unsigned int role, int *value)
 {
-	struct platform_class_bc12_ops_data *temp_data =
-		platform_class_bc12_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_bc12_class_ops *ops =
+		mca_callback_get(&bc12_callbacks, role, &ref);
+	int ret = -1;
 
-	if (!temp_data || !temp_data->ops || !temp_data->ops->get_charge_type)
-		return -1;
-
-	return temp_data->ops->get_charge_type(value, temp_data->data);
+	if (ops && ops->get_charge_type)
+		ret = ops->get_charge_type(value, ref.data);
+	mca_callback_put(&bc12_callbacks, &ref);
+	return ret;
 }
 
 static unsigned int
@@ -151,6 +144,7 @@ static struct adapter_protocol_class_ops g_bc12_ops = {
 static int platform_class_bc12_probe(struct platform_device *pdev)
 {
 	struct platform_class_bc12_info *platform_class_bc12;
+	int ret;
 
 	platform_class_bc12 = devm_kzalloc(
 		&pdev->dev, sizeof(*platform_class_bc12), GFP_KERNEL);
@@ -159,9 +153,11 @@ static int platform_class_bc12_probe(struct platform_device *pdev)
 
 	platform_class_bc12->dev = &pdev->dev;
 	platform_class_bc12_parse_dt(platform_class_bc12);
-	(void)protocol_class_register_ops(ADAPTER_PROTOCOL_BC12, &g_bc12_ops,
+	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_BC12, &g_bc12_ops,
 					  platform_class_bc12);
 
+	if (ret)
+		return ret;
 	platform_set_drvdata(pdev, platform_class_bc12);
 	mca_log_err("probe ok\n");
 	return 0;
@@ -169,6 +165,8 @@ static int platform_class_bc12_probe(struct platform_device *pdev)
 
 static int platform_class_bc12_remove(struct platform_device *pdev)
 {
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_BC12, &g_bc12_ops,
+				      platform_get_drvdata(pdev));
 	return 0;
 }
 

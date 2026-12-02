@@ -100,6 +100,8 @@ struct platform_class_buckchg_ops {
 
 int platform_class_buckchg_ops_register(unsigned int role, void *data,
 					struct platform_class_buckchg_ops *ops);
+int platform_class_buckchg_ops_unregister(unsigned int role, void *data,
+					struct platform_class_buckchg_ops *ops);
 int platform_class_buckchg_ops_enable_hvdcp(unsigned int role, int en);
 int platform_class_buckchg_ops_get_online(unsigned int role, int *online);
 int platform_class_buckchg_ops_is_charge_done(unsigned int role,

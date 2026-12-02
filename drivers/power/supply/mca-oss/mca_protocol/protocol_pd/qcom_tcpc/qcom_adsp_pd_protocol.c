@@ -1,4 +1,5 @@
 #include <linux/module.h>
+#include <linux/limits.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/slab.h>
@@ -75,7 +76,7 @@ struct adsp_pd_protocol {
 static int adsp_pd_protocol_get_pps_max_power(unsigned int *max_power,
 					      void *data)
 {
-	return mca_adsp_glink_write_prop(PD_PROP_PPS_MAX_POWER, max_power,
+	return mca_adsp_glink_read_prop(PD_PROP_PPS_MAX_POWER, max_power,
 					 sizeof(*max_power));
 }
 
@@ -84,7 +85,9 @@ static int adsp_pd_protocol_select_pps_pdo(int volt, int curr, void *data)
 	u32 val;
 
 	mca_log_info("vbus_mv: %d, ibus_ma: %d\n", volt, curr);
-	val = (curr / 50) | ((volt / 20) << 16);
+	if (volt < 0 || curr < 0 || volt / 20 > U16_MAX || curr / 50 > U16_MAX)
+		return -EINVAL;
+	val = (u32)(curr / 50) | ((u32)(volt / 20) << 16);
 	return mca_adsp_glink_write_prop(PD_PROP_SELECT_PPS_PDO, &val,
 					 sizeof(val));
 }
@@ -145,6 +148,8 @@ static int adsp_pd_protocol_get_pdos(struct pd_pdo *pdos, int count, void *data)
 {
 	int ret, i;
 
+	if (!pdos || count <= 0 || count > PROTOCOL_PD_MAX_PDO_NUMS)
+		return -EINVAL;
 	ret = mca_adsp_glink_read_prop(PD_PROP_PDOS, pdos,
 				       count * sizeof(struct pd_pdo));
 	if (count > 0 && ret == 0) {
@@ -571,18 +576,29 @@ static int adsp_pd_protocol_probe(struct platform_device *pdev)
 	}
 
 	pd->event_nb.notifier_call = adsp_pd_protocol_event_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT,
-					&pd->event_nb);
+	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT, &pd->event_nb);
+	if (rc)
+		goto release_pd;
 	pd->abnormal_nb.notifier_call = adsp_pd_protocol_abnormal_cb;
-	mca_event_block_notify_register(MCA_EVENT_CHARGE_STATUS,
-					&pd->abnormal_nb);
-
-	mca_log_err("probe ok\n");
+	rc = mca_event_block_notify_register(MCA_EVENT_CHARGE_STATUS, &pd->abnormal_nb);
+	if (rc)
+		goto release_notifier;
 	return 0;
+
+release_notifier:
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT, &pd->event_nb);
+release_pd:
+	protocol_class_pd_unregister_ops(0, &g_adsp_pd_ops, pd);
+	return rc;
 }
 
 static int adsp_pd_protocol_remove(struct platform_device *pdev)
 {
+	struct adsp_pd_protocol *pd = platform_get_drvdata(pdev);
+
+	mca_event_block_notify_unregister(MCA_EVENT_CHARGE_STATUS, &pd->abnormal_nb);
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT, &pd->event_nb);
+	protocol_class_pd_unregister_ops(0, &g_adsp_pd_ops, pd);
 	return 0;
 }
 

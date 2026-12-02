@@ -1299,13 +1299,13 @@ static int sc8581_get_fsw(struct sc8581_device *cp, int *fsw)
 	u8 byte;
 	int val;
 
-	if (cp->chip_vendor == SC8585) {
-		ret = cp_read_byte(cp->client, SC8581_REG_0C, &byte);
+	ret = cp_read_byte(cp->client, SC8581_REG_0C, &byte);
+	if (ret)
+		return ret;
+	if (cp->chip_vendor == SC8585)
 		val = (byte & SC8585_FSW_SET_MASK) >> SC8585_FSW_SET_SHIFT;
-	} else {
-		ret = cp_read_byte(cp->client, SC8581_REG_0C, &byte);
+	else
 		val = (byte & SC8581_FSW_SET_MASK) >> SC8581_FSW_SET_SHIFT;
-	}
 
 	*fsw = cp->fsw_cfg.min + val * cp->fsw_cfg.step;
 	mca_log_info("%s byte: %02x, val: %d, fsw: %d\n", cp->log_tag, byte,
@@ -1316,23 +1316,22 @@ static int sc8581_get_fsw(struct sc8581_device *cp, int *fsw)
 
 static int sc8581_get_tdie(struct sc8581_device *cp, int *tdie)
 {
-	int ret = 0;
-	int val = 0;
-	u8 byte_h = 0;
-	u8 byte_l = 0;
+	int ret, val;
+	u8 byte_h, byte_l;
 
-	*tdie = 0;
-	if (cp->chip_vendor == SC8585) {
-		ret = cp_read_byte(cp->client, SC8581_REG_27, &byte_h);
-		ret |= cp_read_byte(cp->client, SC8581_REG_28, &byte_l);
-		if (ret) {
-			mca_log_err("read tdie adc failed, ret=%d\n", ret);
-			return 0;
-		}
-		val = (byte_h & SC8581_TDIE_POL_H_MASK << 8) |
-		      (byte_l & SC8581_TDIE_POL_L_MASK);
+	if (cp->chip_vendor != SC8585) {
+		*tdie = 0;
+		return 0;
 	}
 
+	ret = cp_read_byte(cp->client, SC8581_REG_27, &byte_h);
+	if (ret)
+		return ret;
+	ret = cp_read_byte(cp->client, SC8581_REG_28, &byte_l);
+	if (ret)
+		return ret;
+	val = ((byte_h & SC8581_TDIE_POL_H_MASK) << 8) |
+	      (byte_l & SC8581_TDIE_POL_L_MASK);
 	*tdie = val * SC8581_TDIE_ADC_LSB;
 	mca_log_info("%s byte_h: %02x, byte_l: %02x, val: %d, tdie: %d\n",
 		     cp->log_tag, byte_h, byte_l, val, *tdie);
@@ -2390,11 +2389,11 @@ static irqreturn_t sc8581_int_isr(int irq, void *private)
 static int sc8581_parse_dt(struct sc8581_device *bq)
 {
 	struct device_node *np = bq->dev->of_node;
-	int ret = 0;
+	int ret;
 
 	if (!np) {
 		mca_log_err("device tree info missing\n");
-		return -1;
+		return -EINVAL;
 	}
 
 	mca_parse_dts_u32(np, "ic_role", &bq->cp_role, 0);
@@ -2407,32 +2406,38 @@ static int sc8581_parse_dt(struct sc8581_device *bq)
 	bq->irq_gpio = of_get_named_gpio(np, "cp-int", 0);
 	if (!gpio_is_valid(bq->irq_gpio)) {
 		mca_log_err("%s failed to parse irq_gpio\n", bq->log_tag);
-		return -1;
+		return bq->irq_gpio < 0 ? bq->irq_gpio : -EINVAL;
 	}
 
 	bq->nlpm_gpio = of_get_named_gpio(np, "cp-nlpm-gpio", 0);
 	if (!gpio_is_valid(bq->nlpm_gpio)) {
 		mca_log_err("%s failed to parse  sc858_nlpm_gpio\n",
 			    bq->log_tag);
-		return -1;
+		return bq->nlpm_gpio < 0 ? bq->nlpm_gpio : -EINVAL;
 	}
 
 	mca_parse_dts_u32(np, "bat-ovp-threshold", &bq->cfg.bat_ovp_th,
 			  BAT_OVP_TH);
 	mca_parse_dts_u32(np, "bat-ovp-alarm-threshold",
 			  &bq->cfg.bat_ovp_alarm_th, BAT_OVP_ALARM_TH);
-	mca_parse_dts_u32_array(np, "bus-ovp-threshold", bq->cfg.bus_ovp_th,
-				CP_MODE_DIV_MAX);
+	ret = of_property_read_variable_u32_array(np, "bus-ovp-threshold",
+			bq->cfg.bus_ovp_th, CP_MODE_DIV_MAX, CP_MODE_DIV_MAX);
+	if (ret < 0)
+		return ret;
 	mca_log_info("%s bus_ovp [%d,%d,%d]\n", bq->log_tag,
 		     bq->cfg.bus_ovp_th[0], bq->cfg.bus_ovp_th[1],
 		     bq->cfg.bus_ovp_th[2]);
-	mca_parse_dts_u32_array(np, "usb-ovp-threshold", bq->cfg.usb_ovp_th,
-				CP_MODE_DIV_MAX);
+	ret = of_property_read_variable_u32_array(np, "usb-ovp-threshold",
+			bq->cfg.usb_ovp_th, CP_MODE_DIV_MAX, CP_MODE_DIV_MAX);
+	if (ret < 0)
+		return ret;
 	mca_log_info("%s usb_ovp [%d,%d,%d]\n", bq->log_tag,
 		     bq->cfg.usb_ovp_th[0], bq->cfg.usb_ovp_th[1],
 		     bq->cfg.usb_ovp_th[2]);
-	mca_parse_dts_u32_array(np, "bus-ocp-threshold", bq->cfg.bus_ocp_th,
-				CP_MODE_DIV_MAX);
+	ret = of_property_read_variable_u32_array(np, "bus-ocp-threshold",
+			bq->cfg.bus_ocp_th, CP_MODE_DIV_MAX, CP_MODE_DIV_MAX);
+	if (ret < 0)
+		return ret;
 	mca_log_info("%s bus_ocp [%d,%d,%d]\n", bq->log_tag,
 		     bq->cfg.bus_ocp_th[0], bq->cfg.bus_ocp_th[1],
 		     bq->cfg.bus_ocp_th[2]);
@@ -2445,7 +2450,7 @@ static int sc8581_parse_dt(struct sc8581_device *bq)
 	mca_parse_dts_u32(np, "pmid2-ovp-threshold", &bq->cfg.pmid2out_ovp_th,
 			  PMID2OUT_OVP_TH);
 
-	return ret;
+	return 0;
 }
 
 static int sc8581_register_irq(struct sc8581_device *bq)
@@ -2476,6 +2481,14 @@ static int sc8581_register_irq(struct sc8581_device *bq)
 	bq->irq_wake_enabled = !enable_irq_wake(bq->irq);
 
 	return 0;
+}
+
+static void sc8581_release_irq(struct sc8581_device *bq)
+{
+	if (bq->irq_wake_enabled)
+		disable_irq_wake(bq->irq);
+	free_irq(bq->irq, bq);
+	cancel_delayed_work_sync(&bq->irq_handle_work);
 }
 
 static int sc8581_init_gpio(struct sc8581_device *bq)
@@ -2621,6 +2634,12 @@ static int sc8581_probe(struct i2c_client *client,
 	bq->chip_ok = true;
 	bq->ovpgate_en = true;
 	bq->i2c_is_working = true;
+	ret = platform_class_cp_register_ops(bq->cp_role, &sc8581_chg_ops, bq);
+	if (ret) {
+		sc8581_release_irq(bq);
+		cp_enable_adc(bq, false);
+		return ret;
+	}
 	schedule_delayed_work(&bq->irq_handle_work, 0);
 #ifdef CONFIG_DEBUG_FS
 	reg_info.address = SC8581_REG_00;
@@ -2633,7 +2652,6 @@ static int sc8581_probe(struct i2c_client *client,
 		mca_debugfs_create_group("sc85xx_00", cp_debugfs_field_tbl,
 					 CP_DEBUGFS_ATTRS_SIZE, bq);
 #endif
-	platform_class_cp_register_ops(bq->cp_role, &sc8581_chg_ops, bq);
 	mca_log_charge_log_register(bq->cp_role == SC8581_SLAVE ?
 		MCA_CHARGE_LOG_ID_CP_SLAVE_IC : MCA_CHARGE_LOG_ID_CP_MASTER_IC,
 				    &g_sc8581_log_ops, bq);
@@ -2687,10 +2705,8 @@ static void sc8581_remove(struct i2c_client *client)
 	struct sc8581_device *bq = i2c_get_clientdata(client);
 	int ret = 0;
 
-	if (bq->irq_wake_enabled)
-		disable_irq_wake(bq->irq);
-	free_irq(bq->irq, bq);
-	cancel_delayed_work_sync(&bq->irq_handle_work);
+	platform_class_cp_unregister_ops(bq->cp_role, &sc8581_chg_ops, bq);
+	sc8581_release_irq(bq);
 	device_init_wakeup(bq->dev, false);
 	mca_debugfs_remove_groups(bq);
 	mca_log_charge_log_unregister(bq->cp_role == SC8581_SLAVE ?
@@ -2707,7 +2723,8 @@ static void sc8581_shutdown(struct i2c_client *client)
 	int ret = 0;
 
 	ret = cp_enable_adc(bq, false);
-	ret |= gpio_direction_output(bq->nlpm_gpio, 0);
+	if (bq->cp_role == SC8581_MASTER)
+		ret |= gpio_direction_output(bq->nlpm_gpio, 0);
 	if (ret)
 		mca_log_err("%s unable to reset adc and nlpm fail\n",
 			    bq->log_tag);

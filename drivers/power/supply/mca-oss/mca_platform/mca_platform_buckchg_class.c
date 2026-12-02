@@ -17,1048 +17,1184 @@
  *
  */
 #include <linux/module.h>
+#include <mca/common/mca_callback_registry.h>
 #include <linux/platform_device.h>
 #include <mca/platform/platform_buckchg_class.h>
 
-struct platform_class_buckchg_data {
-	void *data;
-	struct platform_class_buckchg_ops *ops;
-};
-
-#define platform_class_buckchg_invalid_ops(data, name) \
-	(!data || !(data->ops) || !(data->ops->name))
-
-static struct platform_class_buckchg_data
-	platform_buckchg_ops_data[MAX_BUCK_CHARGER];
-
-static struct platform_class_buckchg_data *
-platform_class_buckchg_get_ops_data(unsigned int role)
-{
-	if (role >= MAX_BUCK_CHARGER)
-		return NULL;
-
-	return &platform_buckchg_ops_data[role];
-}
+DEFINE_MCA_CALLBACK_REGISTRY(buckchg_callbacks, MAX_BUCK_CHARGER);
 
 int platform_class_buckchg_ops_register(unsigned int role, void *data,
 					struct platform_class_buckchg_ops *ops)
 {
-	if (role >= MAX_BUCK_CHARGER)
-		return -1;
-
-	platform_buckchg_ops_data[role].data = data;
-	platform_buckchg_ops_data[role].ops = ops;
-
-	return 0;
+	return mca_callback_register(&buckchg_callbacks, role, ops, data);
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_register);
 
+int platform_class_buckchg_ops_unregister(unsigned int role, void *data,
+					struct platform_class_buckchg_ops *ops)
+{
+	return mca_callback_unregister(&buckchg_callbacks, role, ops, data);
+}
+EXPORT_SYMBOL_GPL(platform_class_buckchg_ops_unregister);
+
 int platform_class_buckchg_ops_enable_hvdcp(unsigned int role, int en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, enable_hvdcp))
-		return -1;
-
-	return temp_data->ops->enable_hvdcp(temp_data->data, en);
+	if (ops && ops->enable_hvdcp)
+		ret = ops->enable_hvdcp(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_enable_hvdcp);
 
 int platform_class_buckchg_ops_get_online(unsigned int role, int *online)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_online))
-		return -1;
-
-	return temp_data->ops->get_online(temp_data->data, online);
+	if (ops && ops->get_online)
+		ret = ops->get_online(ref.data, online);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_online);
 
 int platform_class_buckchg_ops_is_charge_done(unsigned int role,
 					      bool *charge_done)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, is_charge_done))
-		return -1;
-
-	return temp_data->ops->is_charge_done(temp_data->data, charge_done);
+	if (ops && ops->is_charge_done)
+		ret = ops->is_charge_done(ref.data, charge_done);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_is_charge_done);
 
 int platform_class_buckchg_ops_get_hiz_status(unsigned int role, int *hz)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_hiz_status))
-		return -1;
-
-	return temp_data->ops->get_hiz_status(temp_data->data, hz);
+	if (ops && ops->get_hiz_status)
+		ret = ops->get_hiz_status(ref.data, hz);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_hiz_status);
 
 int platform_class_buckchg_ops_get_input_volt_lmt(unsigned int role, int *mV)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_input_volt_lmt))
-		return -1;
-
-	return temp_data->ops->get_input_volt_lmt(temp_data->data, mV);
+	if (ops && ops->get_input_volt_lmt)
+		ret = ops->get_input_volt_lmt(ref.data, mV);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_input_volt_lmt);
 
 int platform_class_buckchg_ops_get_input_curr_lmt(unsigned int role, int *mA)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_input_curr_lmt))
-		return -1;
-
-	return temp_data->ops->get_input_curr_lmt(temp_data->data, mA);
+	if (ops && ops->get_input_curr_lmt)
+		ret = ops->get_input_curr_lmt(ref.data, mA);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_input_curr_lmt);
 
 int platform_class_buckchg_ops_get_bus_curr(unsigned int role, int *bus_curr)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_curr))
-		return -1;
-
-	return temp_data->ops->get_bus_curr(temp_data->data, bus_curr);
+	if (ops && ops->get_bus_curr)
+		ret = ops->get_bus_curr(ref.data, bus_curr);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_bus_curr);
 
 int platform_class_buckchg_ops_get_bus_volt(unsigned int role, int *bus_volt)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_volt))
-		return -1;
-
-	return temp_data->ops->get_bus_volt(temp_data->data, bus_volt);
+	if (ops && ops->get_bus_volt)
+		ret = ops->get_bus_volt(ref.data, bus_volt);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_bus_volt);
 
 int platform_class_buckchg_ops_get_usb_sns_volt(unsigned int role,
 						int *bus_volt)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_volt))
-		return -1;
-
-	return temp_data->ops->get_usb_sns_volt(temp_data->data, bus_volt);
+	if (ops && ops->get_usb_sns_volt)
+		ret = ops->get_usb_sns_volt(ref.data, bus_volt);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_usb_sns_volt);
 
 int platform_class_buckchg_ops_get_ac_volt(unsigned int role, int *mV)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_ac_volt))
-		return -1;
-
-	return temp_data->ops->get_ac_volt(temp_data->data, mV);
+	if (ops && ops->get_ac_volt)
+		ret = ops->get_ac_volt(ref.data, mV);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_ac_volt);
 
 int platform_class_buckchg_ops_get_batt_volt_sns(unsigned int role, int *sns)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_volt_sns))
-		return -1;
-
-	return temp_data->ops->get_batt_volt_sns(temp_data->data, sns);
+	if (ops && ops->get_batt_volt_sns)
+		ret = ops->get_batt_volt_sns(ref.data, sns);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_batt_volt_sns);
 
 int platform_class_buckchg_ops_get_batt_volt(unsigned int role, int *mV)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_volt))
-		return -1;
-
-	return temp_data->ops->get_batt_volt(temp_data->data, mV);
+	if (ops && ops->get_batt_volt)
+		ret = ops->get_batt_volt(ref.data, mV);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_batt_volt);
 
 int platform_class_buckchg_ops_get_batt_curr(unsigned int role, int *mA)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_curr))
-		return -1;
-
-	return temp_data->ops->get_batt_curr(temp_data->data, mA);
+	if (ops && ops->get_batt_curr)
+		ret = ops->get_batt_curr(ref.data, mA);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_batt_curr);
 
 int platform_class_buckchg_ops_get_sys_volt(unsigned int role, int *vsys_min)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_sys_volt))
-		return -1;
-
-	return temp_data->ops->get_sys_volt(temp_data->data, vsys_min);
+	if (ops && ops->get_sys_volt)
+		ret = ops->get_sys_volt(ref.data, vsys_min);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_sys_volt);
 
 int platform_class_buckchg_ops_get_bus_tsns(unsigned int role, int *sns)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_bus_tsns))
-		return -1;
-
-	return temp_data->ops->get_bus_tsns(temp_data->data, sns);
+	if (ops && ops->get_bus_tsns)
+		ret = ops->get_bus_tsns(ref.data, sns);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_bus_tsns);
 
 int platform_class_buckchg_ops_get_batt_tsns(unsigned int role, int *sns)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_tsns))
-		return -1;
-
-	return temp_data->ops->get_batt_tsns(temp_data->data, sns);
+	if (ops && ops->get_batt_tsns)
+		ret = ops->get_batt_tsns(ref.data, sns);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_batt_tsns);
 
 int platform_class_buckchg_ops_get_die_temp(unsigned int role, int *temp)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_die_temp))
-		return -1;
-
-	return temp_data->ops->get_die_temp(temp_data->data, temp);
+	if (ops && ops->get_die_temp)
+		ret = ops->get_die_temp(ref.data, temp);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_die_temp);
 
 int platform_class_buckchg_ops_get_batt_id(unsigned int role, int *id)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_batt_id))
-		return -1;
-
-	return temp_data->ops->get_batt_id(temp_data->data, id);
+	if (ops && ops->get_batt_id)
+		ret = ops->get_batt_id(ref.data, id);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_batt_id);
 
 int platform_class_buckchg_ops_get_chg_status(unsigned int role,
 					      int *chg_status)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_chg_status))
-		return -1;
-
-	return temp_data->ops->get_chg_status(temp_data->data, chg_status);
+	if (ops && ops->get_chg_status)
+		ret = ops->get_chg_status(ref.data, chg_status);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_chg_status);
 
 int platform_class_buckchg_ops_get_chg_type(unsigned int role, int *chg_type)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_chg_type))
-		return -1;
-
-	return temp_data->ops->get_chg_type(temp_data->data, chg_type);
+	if (ops && ops->get_chg_type)
+		ret = ops->get_chg_type(ref.data, chg_type);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_chg_type);
 
 int platform_class_buckchg_ops_get_term_curr(unsigned int role, int *term_curr)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_term_curr))
-		return -1;
-
-	return temp_data->ops->get_term_curr(temp_data->data, term_curr);
+	if (ops && ops->get_term_curr)
+		ret = ops->get_term_curr(ref.data, term_curr);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_term_curr);
 
 int platform_class_buckchg_ops_get_term_volt(unsigned int role, int *term_volt)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_term_volt))
-		return -1;
-
-	return temp_data->ops->get_term_volt(temp_data->data, term_volt);
+	if (ops && ops->get_term_volt)
+		ret = ops->get_term_volt(ref.data, term_volt);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_term_volt);
 
 int platform_class_buckchg_ops_get_wls_curr(unsigned int role, int *wls_curr)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_wls_curr))
-		return -1;
-
-	return temp_data->ops->get_wls_curr(temp_data->data, wls_curr);
+	if (ops && ops->get_wls_curr)
+		ret = ops->get_wls_curr(ref.data, wls_curr);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_wls_curr);
 
 int platform_class_buckchg_ops_set_hiz(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_hiz))
-		return -1;
-
-	return temp_data->ops->set_hiz(temp_data->data, en);
+	if (ops && ops->set_hiz)
+		ret = ops->set_hiz(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_hiz);
 
 int platform_class_buckchg_ops_set_wls_hiz(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_wls_hiz))
-		return -1;
-
-	return temp_data->ops->set_wls_hiz(temp_data->data, en);
+	if (ops && ops->set_wls_hiz)
+		ret = ops->set_wls_hiz(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_wls_hiz);
 
 int platform_class_buckchg_ops_set_input_curr_lmt(unsigned int role, int ma)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_input_curr_lmt))
-		return -1;
-
-	return temp_data->ops->set_input_curr_lmt(temp_data->data, ma);
+	if (ops && ops->set_input_curr_lmt)
+		ret = ops->set_input_curr_lmt(ref.data, ma);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_input_curr_lmt);
 
 int platform_class_buckchg_ops_set_wls_input_curr_lmt(unsigned int role, int ma)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       set_wls_input_curr_lmt))
-		return -1;
-
-	return temp_data->ops->set_wls_input_curr_lmt(temp_data->data, ma);
+	if (ops && ops->set_wls_input_curr_lmt)
+		ret = ops->set_wls_input_curr_lmt(ref.data, ma);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_wls_input_curr_lmt);
 
 int platform_class_buckchg_ops_set_input_volt_lmt(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_input_volt_lmt))
-		return -1;
-
-	return temp_data->ops->set_input_volt_lmt(temp_data->data, mv);
+	if (ops && ops->set_input_volt_lmt)
+		ret = ops->set_input_volt_lmt(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_input_volt_lmt);
 
 int platform_class_buckchg_ops_set_ichg(unsigned int role, int ma)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_ichg))
-		return -1;
-
-	return temp_data->ops->set_ichg(temp_data->data, ma);
+	if (ops && ops->set_ichg)
+		ret = ops->set_ichg(ref.data, ma);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_ichg);
 
 int platform_class_buckchg_ops_set_chg(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_chg))
-		return -1;
-
-	return temp_data->ops->set_chg(temp_data->data, en);
+	if (ops && ops->set_chg)
+		ret = ops->set_chg(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_chg);
 
 int platform_class_buckchg_ops_set_buck_fsw(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_buck_fsw))
-		return -1;
-
-	return temp_data->ops->set_buck_fsw(temp_data->data, mv);
+	if (ops && ops->set_buck_fsw)
+		ret = ops->set_buck_fsw(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_buck_fsw);
 
 int platform_class_buckchg_ops_set_otg_curr(unsigned int role, int ma)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_otg_curr))
-		return -1;
-
-	return temp_data->ops->set_otg_curr(temp_data->data, ma);
+	if (ops && ops->set_otg_curr)
+		ret = ops->set_otg_curr(ref.data, ma);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_otg_curr);
 
 int platform_class_buckchg_ops_set_otg_volt(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_otg_volt))
-		return -1;
-
-	return temp_data->ops->set_otg_volt(temp_data->data, mv);
+	if (ops && ops->set_otg_volt)
+		ret = ops->set_otg_volt(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_otg_volt);
 
 int platform_class_buckchg_ops_set_term(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_term))
-		return -1;
-
-	return temp_data->ops->set_term(temp_data->data, en);
+	if (ops && ops->set_term)
+		ret = ops->set_term(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_term);
 
 int platform_class_buckchg_ops_set_term_curr(unsigned int role, int ma)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_term_curr))
-		return -1;
-
-	return temp_data->ops->set_term_curr(temp_data->data, ma);
+	if (ops && ops->set_term_curr)
+		ret = ops->set_term_curr(ref.data, ma);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_term_curr);
 
 int platform_class_buckchg_ops_set_term_volt(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_term_volt))
-		return -1;
-
-	return temp_data->ops->set_term_volt(temp_data->data, mv);
+	if (ops && ops->set_term_volt)
+		ret = ops->set_term_volt(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_term_volt);
 
 int platform_class_buckchg_ops_adc_enable(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, adc_enable))
-		return -1;
-
-	return temp_data->ops->adc_enable(temp_data->data, en);
+	if (ops && ops->adc_enable)
+		ret = ops->adc_enable(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_adc_enable);
 
 int platform_class_buckchg_ops_set_prechg_volt(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_prechg_volt))
-		return -1;
-
-	return temp_data->ops->set_prechg_volt(temp_data->data, mv);
+	if (ops && ops->set_prechg_volt)
+		ret = ops->set_prechg_volt(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_prechg_volt);
 
 int platform_class_buckchg_ops_set_prechg_curr(unsigned int role, int ma)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_prechg_curr))
-		return -1;
-
-	return temp_data->ops->set_prechg_curr(temp_data->data, ma);
+	if (ops && ops->set_prechg_curr)
+		ret = ops->set_prechg_curr(ref.data, ma);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_prechg_curr);
 
 int platform_class_buckchg_ops_force_dpdm(unsigned int role, int en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, force_dpdm))
-		return -1;
-
-	return temp_data->ops->force_dpdm(temp_data->data, en);
+	if (ops && ops->force_dpdm)
+		ret = ops->force_dpdm(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_force_dpdm);
 
 int platform_class_buckchg_ops_request_dpdm(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, request_dpdm))
-		return -1;
-
-	return temp_data->ops->request_dpdm(temp_data->data, en);
+	if (ops && ops->request_dpdm)
+		ret = ops->request_dpdm(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_request_dpdm);
 
 int platform_class_buckchg_ops_set_wd_timeout(unsigned int role, int ms)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_wd_timeout))
-		return -1;
-
-	return temp_data->ops->set_wd_timeout(temp_data->data, ms);
+	if (ops && ops->set_wd_timeout)
+		ret = ops->set_wd_timeout(ref.data, ms);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_wd_timeout);
 
 int platform_class_buckchg_ops_kick_wd(unsigned int role)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, kick_wd))
-		return -1;
-
-	return temp_data->ops->kick_wd(temp_data->data);
+	if (ops && ops->kick_wd)
+		ret = ops->kick_wd(ref.data);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_kick_wd);
 
 int platform_class_buckchg_ops_set_qc_volt(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_qc_volt))
-		return -1;
-
-	return temp_data->ops->set_qc_volt(temp_data->data, mv);
+	if (ops && ops->set_qc_volt)
+		ret = ops->set_qc_volt(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_qc_volt);
 
 int platform_class_buckchg_ops_set_usb_aicl_cont_thd(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       set_usb_aicl_cont_thd))
-		return -1;
-
-	return temp_data->ops->set_usb_aicl_cont_thd(temp_data->data, mv);
+	if (ops && ops->set_usb_aicl_cont_thd)
+		ret = ops->set_usb_aicl_cont_thd(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_usb_aicl_cont_thd);
 
 int platform_class_buckchg_ops_get_usb_aicl_cont_thd(unsigned int role, int *mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       get_usb_aicl_cont_thd))
-		return -1;
-
-	return temp_data->ops->get_usb_aicl_cont_thd(temp_data->data, mv);
+	if (ops && ops->get_usb_aicl_cont_thd)
+		ret = ops->get_usb_aicl_cont_thd(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_usb_aicl_cont_thd);
 
 int platform_class_buckchg_ops_set_opt_fws(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_opt_fws))
-		return -1;
-
-	return temp_data->ops->set_opt_fws(temp_data->data, mv);
+	if (ops && ops->set_opt_fws)
+		ret = ops->set_opt_fws(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_opt_fws);
 
 int platform_class_buckchg_ops_usb_adapter_allow_override(unsigned int role,
 							  bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       usb_adapter_allow_override))
-		return -1;
-
-	return temp_data->ops->usb_adapter_allow_override(temp_data->data, en);
+	if (ops && ops->usb_adapter_allow_override)
+		ret = ops->usb_adapter_allow_override(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_usb_adapter_allow_override);
 
 int platform_class_buckchg_ops_set_qc3_volt(unsigned int role, int mv)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_qc3_volt))
-		return -1;
-
-	return temp_data->ops->set_qc3_volt(temp_data->data, mv);
+	if (ops && ops->set_qc3_volt)
+		ret = ops->set_qc3_volt(ref.data, mv);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_qc3_volt);
 
 int platform_class_buckchg_ops_get_otg_boost_src(unsigned int role,
 						 int *otg_boost_src)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_otg_boost_src))
-		return -1;
-
-	return temp_data->ops->get_otg_boost_src(temp_data->data,
-						 otg_boost_src);
+	if (ops && ops->get_otg_boost_src)
+		ret = ops->get_otg_boost_src(ref.data, otg_boost_src);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_otg_boost_src);
 
 int platform_class_buckchg_ops_get_otg_boost_enable_status(
 	unsigned int role, int *otg_boost_enable_sts)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       get_otg_boost_enable_status))
-		return -1;
-
-	return temp_data->ops->get_otg_boost_enable_status(
-		temp_data->data, otg_boost_enable_sts);
+	if (ops && ops->get_otg_boost_enable_status)
+		ret = ops->get_otg_boost_enable_status(ref.data, otg_boost_enable_sts);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_otg_boost_enable_status);
 
 int platform_class_buckchg_ops_get_otg_gate_enable_status(
 	unsigned int role, int *otg_gate_enable_sts)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       get_otg_gate_enable_status))
-		return -1;
-
-	return temp_data->ops->get_otg_gate_enable_status(temp_data->data,
-							  otg_gate_enable_sts);
+	if (ops && ops->get_otg_gate_enable_status)
+		ret = ops->get_otg_gate_enable_status(ref.data, otg_gate_enable_sts);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_otg_gate_enable_status);
 
 int platform_class_buckchg_ops_set_otg(unsigned int role, int en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data,
-					       set_otg))
-		return -1;
-
-	return temp_data->ops->set_otg(temp_data->data, en);
+	if (ops && ops->set_otg)
+		ret = ops->set_otg(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_otg);
 
 int platform_class_buckchg_ops_set_boost_enable(unsigned int role,
 						int src_enable)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_boost_enable))
-		return -1;
-
-	return temp_data->ops->set_boost_enable(temp_data->data, src_enable);
+	if (ops && ops->set_boost_enable)
+		ret = ops->set_boost_enable(ref.data, src_enable);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_boost_enable);
 
 int platform_class_buckchg_ops_set_boost_voltage(unsigned int role,
 						 int src_value)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_boost_voltage))
-		return -1;
-
-	return temp_data->ops->set_boost_voltage(temp_data->data, src_value);
+	if (ops && ops->set_boost_voltage)
+		ret = ops->set_boost_voltage(ref.data, src_value);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_boost_voltage);
 
 int platform_class_buckchg_ops_set_aicl_enable(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_aicl_enable))
-		return -1;
-
-	return temp_data->ops->set_aicl_enable(temp_data->data, en);
+	if (ops && ops->set_aicl_enable)
+		ret = ops->set_aicl_enable(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_aicl_enable);
 
 int platform_class_buckchg_ops_set_rerun_aicl(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_rerun_aicl))
-		return -1;
-
-	return temp_data->ops->set_rerun_aicl(temp_data->data, en);
+	if (ops && ops->set_rerun_aicl)
+		ret = ops->set_rerun_aicl(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_rerun_aicl);
 
 int platform_class_buckchg_ops_is_support_cid(unsigned int role, bool *en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, is_support_cid))
-		return -1;
-
-	return temp_data->ops->is_support_cid(temp_data->data, en);
+	if (ops && ops->is_support_cid)
+		ret = ops->is_support_cid(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_is_support_cid);
 
 int platform_class_buckchg_ops_set_ship_mode(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_ship_mode))
-		return -1;
-
-	return temp_data->ops->set_ship_mode(temp_data->data, en);
+	if (ops && ops->set_ship_mode)
+		ret = ops->set_ship_mode(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_ship_mode);
 
 int platform_class_buckchg_ops_get_ship_mode(unsigned int role, bool *en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_ship_mode))
-		return -1;
-
-	return temp_data->ops->get_ship_mode(temp_data->data, en);
+	if (ops && ops->get_ship_mode)
+		ret = ops->get_ship_mode(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_ship_mode);
 
 int platform_class_buckchg_ops_set_wls_vdd_flag(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_wls_vdd_flag))
-		return -1;
-
-	return temp_data->ops->set_wls_vdd_flag(temp_data->data, en);
+	if (ops && ops->set_wls_vdd_flag)
+		ret = ops->set_wls_vdd_flag(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_wls_vdd_flag);
 int platform_class_buckchg_ops_get_lpd_enable(unsigned int role, int *lpd_en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_enable))
-		return -1;
-
-	return temp_data->ops->get_lpd_enable(temp_data->data, lpd_en);
+	if (ops && ops->get_lpd_enable)
+		ret = ops->get_lpd_enable(ref.data, lpd_en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_enable);
 
 int platform_class_buckchg_ops_get_lpd_status(unsigned int role,
 					      int *lpd_status)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_status))
-		return -1;
-
-	return temp_data->ops->get_lpd_status(temp_data->data, lpd_status);
+	if (ops && ops->get_lpd_status)
+		ret = ops->get_lpd_status(ref.data, lpd_status);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_status);
 
 int platform_class_buckchg_ops_get_lpd_sbu1(unsigned int role, int *lpd_sbu1)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_sbu1))
-		return -1;
-
-	return temp_data->ops->get_lpd_sbu1(temp_data->data, lpd_sbu1);
+	if (ops && ops->get_lpd_sbu1)
+		ret = ops->get_lpd_sbu1(ref.data, lpd_sbu1);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_sbu1);
 
 int platform_class_buckchg_ops_get_lpd_sbu2(unsigned int role, int *lpd_sbu2)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_sbu2))
-		return -1;
-
-	return temp_data->ops->get_lpd_sbu2(temp_data->data, lpd_sbu2);
+	if (ops && ops->get_lpd_sbu2)
+		ret = ops->get_lpd_sbu2(ref.data, lpd_sbu2);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_sbu2);
 
 int platform_class_buckchg_ops_get_lpd_cc1(unsigned int role, int *lpd_cc1)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_cc1))
-		return -1;
-
-	return temp_data->ops->get_lpd_cc1(temp_data->data, lpd_cc1);
+	if (ops && ops->get_lpd_cc1)
+		ret = ops->get_lpd_cc1(ref.data, lpd_cc1);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_cc1);
 
 int platform_class_buckchg_ops_get_lpd_cc2(unsigned int role, int *lpd_cc2)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_cc2))
-		return -1;
-
-	return temp_data->ops->get_lpd_cc2(temp_data->data, lpd_cc2);
+	if (ops && ops->get_lpd_cc2)
+		ret = ops->get_lpd_cc2(ref.data, lpd_cc2);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_cc2);
 
 int platform_class_buckchg_ops_get_lpd_dp(unsigned int role, int *lpd_dp)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_dp))
-		return -1;
-
-	return temp_data->ops->get_lpd_dp(temp_data->data, lpd_dp);
+	if (ops && ops->get_lpd_dp)
+		ret = ops->get_lpd_dp(ref.data, lpd_dp);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_dp);
 
 int platform_class_buckchg_ops_get_lpd_dm(unsigned int role, int *lpd_dm)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_dm))
-		return -1;
-
-	return temp_data->ops->get_lpd_dm(temp_data->data, lpd_dm);
+	if (ops && ops->get_lpd_dm)
+		ret = ops->get_lpd_dm(ref.data, lpd_dm);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_dm);
 
 int platform_class_buckchg_ops_set_lpd_sbu1(unsigned int role, int lpd_sbu1)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_lpd_sbu1))
-		return -1;
-
-	return temp_data->ops->set_lpd_sbu1(temp_data->data, lpd_sbu1);
+	if (ops && ops->set_lpd_sbu1)
+		ret = ops->set_lpd_sbu1(ref.data, lpd_sbu1);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_lpd_sbu1);
 
 int platform_class_buckchg_ops_set_lpd_control(unsigned int role,
 					       int lpd_control)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_lpd_control))
-		return -1;
-
-	return temp_data->ops->set_lpd_control(temp_data->data, lpd_control);
+	if (ops && ops->set_lpd_control)
+		ret = ops->set_lpd_control(ref.data, lpd_control);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_lpd_control);
 
 int platform_class_buckchg_ops_get_lpd_control(unsigned int role,
 					       int *lpd_control)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_control))
-		return -1;
-
-	return temp_data->ops->get_lpd_control(temp_data->data, lpd_control);
+	if (ops && ops->get_lpd_control)
+		ret = ops->get_lpd_control(ref.data, lpd_control);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_control);
 
 int platform_class_buckchg_ops_set_lpd_uart_control(unsigned int role,
 						    int lpd_uart_control)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_lpd_uart_control))
-		return -1;
-
-	return temp_data->ops->set_lpd_uart_control(temp_data->data,
-						    lpd_uart_control);
+	if (ops && ops->set_lpd_uart_control)
+		ret = ops->set_lpd_uart_control(ref.data, lpd_uart_control);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_lpd_uart_control);
 
 int platform_class_buckchg_ops_get_lpd_uart_control(unsigned int role,
 						    int *lpd_uart_control)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_lpd_uart_control))
-		return -1;
-
-	return temp_data->ops->get_lpd_uart_control(temp_data->data,
-						    lpd_uart_control);
+	if (ops && ops->get_lpd_uart_control)
+		ret = ops->get_lpd_uart_control(ref.data, lpd_uart_control);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_lpd_uart_control);
 
 int platform_class_buckchg_ops_get_pack_vbat(unsigned int role, int *pvbat)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_pack_vbat))
-		return -1;
-
-	return temp_data->ops->get_pack_vbat(temp_data->data, pvbat);
+	if (ops && ops->get_pack_vbat)
+		ret = ops->get_pack_vbat(ref.data, pvbat);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_pack_vbat);
 
 int platform_class_buckchg_ops_set_eu_model(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_eu_model))
-		return -1;
-
-	return temp_data->ops->set_eu_model(temp_data->data, en);
+	if (ops && ops->set_eu_model)
+		ret = ops->set_eu_model(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_eu_model);
 
 int platform_class_buckchg_ops_is_init_ok(unsigned int role)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, is_init_ok))
-		return -1;
-
-	return temp_data->ops->is_init_ok(temp_data->data);
+	if (ops && ops->is_init_ok)
+		ret = ops->is_init_ok(ref.data);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_is_init_ok);
 
 int platform_class_buckchg_ops_set_restart_aicl(unsigned int role, bool en)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_restart_aicl))
-		return -1;
-
-	return temp_data->ops->set_restart_aicl(temp_data->data, en);
+	if (ops && ops->set_restart_aicl)
+		ret = ops->set_restart_aicl(ref.data, en);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_restart_aicl);
 
 int platform_class_buckchg_ops_get_pack_ibat(unsigned int role, int *ibat)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_pack_ibat))
-		return -1;
-
-	return temp_data->ops->get_pack_ibat(temp_data->data, ibat);
+	if (ops && ops->get_pack_ibat)
+		ret = ops->get_pack_ibat(ref.data, ibat);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_pack_ibat);
 
 int platform_class_buckchg_ops_get_pack_tbat(unsigned int role, int *tbat)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_pack_tbat))
-		return -1;
-
-	return temp_data->ops->get_pack_tbat(temp_data->data, tbat);
+	if (ops && ops->get_pack_tbat)
+		ret = ops->get_pack_tbat(ref.data, tbat);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_pack_tbat);
 
 int platform_class_buckchg_ops_get_aicl_status(unsigned int role, int *status)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, get_aicl_status))
-		return -1;
-
-	return temp_data->ops->get_aicl_status(temp_data->data, status);
+	if (ops && ops->get_aicl_status)
+		ret = ops->get_aicl_status(ref.data, status);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_get_aicl_status);
 
 int platform_class_buckchg_ops_set_too_hot_limit(unsigned int role, int limit)
 {
-	struct platform_class_buckchg_data *temp_data =
-		platform_class_buckchg_get_ops_data(role);
+	struct mca_callback_ref ref;
+	const struct platform_class_buckchg_ops *ops =
+		mca_callback_get(&buckchg_callbacks, role, &ref);
+	int ret = -1;
 
-	if (platform_class_buckchg_invalid_ops(temp_data, set_too_hot_limit))
-		return -1;
-
-	return temp_data->ops->set_too_hot_limit(temp_data->data, limit);
+	if (ops && ops->set_too_hot_limit)
+		ret = ops->set_too_hot_limit(ref.data, limit);
+	mca_callback_put(&buckchg_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_buckchg_ops_set_too_hot_limit);
 

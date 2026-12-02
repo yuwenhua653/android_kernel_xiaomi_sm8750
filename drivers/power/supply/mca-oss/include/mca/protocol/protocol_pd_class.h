@@ -108,6 +108,7 @@ struct protocol_class_pd_ops {
 };
 
 int protocol_class_pd_register_ops(unsigned int port_num, struct protocol_class_pd_ops *ops, void *data);
+int protocol_class_pd_unregister_ops(unsigned int port_num, struct protocol_class_pd_ops *ops, void *data);
 int protocol_class_pd_get_pps_max_power(unsigned int port_num, unsigned int *max_power);
 int protocol_class_pd_set_pps_pdo_select(unsigned int port_num, int volt, int curr);
 int protocol_class_pd_get_pps_ptf(unsigned int port_num, int *pps_ptf);

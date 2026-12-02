@@ -18,6 +18,7 @@
  */
 
 #include <linux/module.h>
+#include <mca/common/mca_callback_registry.h>
 #include <linux/stat.h>
 #include <linux/init.h>
 #include <linux/ctype.h>
@@ -35,89 +36,86 @@
 #define MCA_LOG_TAG "protocol_qc_class"
 #endif
 
-#define protocol_class_qc_invalid_ops(temp, name) (!temp || !temp->ops || !temp->ops->name)
 
-struct protocol_class_qc_ops_data {
-	void *data;
-	struct protocol_class_qc_ops *ops;
-};
-
-static unsigned int g_cur_port;
-static struct protocol_class_qc_ops_data g_protocol_qc_data[TYPEC_PORT_MAX];
-
-static struct protocol_class_qc_ops_data *protocol_class_qc_get_ops_data(unsigned int port_num)
-{
-	if (port_num >= TYPEC_PORT_MAX || !g_protocol_qc_data[port_num].ops)
-		return NULL;
-
-	return &g_protocol_qc_data[port_num];
-}
+DEFINE_MCA_CALLBACK_REGISTRY(qc_callbacks, TYPEC_PORT_MAX);
 
 int protocol_class_qc3_check_class_type(unsigned int port_num, int *type)
 {
-	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_qc_ops *ops =
+		mca_callback_get(&qc_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc3_check_class_type))
-		return -1;
-
-	return temp_data->ops->protocol_qc3_check_class_type(type, temp_data->data);
+	if (ops && ops->protocol_qc3_check_class_type)
+		ret = ops->protocol_qc3_check_class_type(type, ref.data);
+	mca_callback_put(&qc_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_qc3_check_class_type);
 
 int protocol_class_qc_get_qc_type(unsigned int port_num, int *type)
 {
-	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_qc_ops *ops =
+		mca_callback_get(&qc_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc_get_qc_type))
-		return -1;
-
-	return temp_data->ops->protocol_qc_get_qc_type(type, temp_data->data);
+	if (ops && ops->protocol_qc_get_qc_type)
+		ret = ops->protocol_qc_get_qc_type(type, ref.data);
+	mca_callback_put(&qc_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_qc_get_qc_type);
 
 int protocol_class_qc_set_volt(unsigned int port_num, int volt)
 {
-	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_qc_ops *ops =
+		mca_callback_get(&qc_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc_set_volt))
-		return -1;
-
-	return temp_data->ops->protocol_qc_set_volt(temp_data->data, volt);
+	if (ops && ops->protocol_qc_set_volt)
+		ret = ops->protocol_qc_set_volt(ref.data, volt);
+	mca_callback_put(&qc_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_qc_set_volt);
 
 int protocol_class_qc_set_volt_cmd(unsigned int port_num, int hvdcp_cmd)
 {
-	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
+	struct mca_callback_ref ref;
+	const struct protocol_class_qc_ops *ops =
+		mca_callback_get(&qc_callbacks, port_num, &ref);
+	int ret = -1;
 
-	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc_set_volt_cmd))
-		return -1;
-
-	return temp_data->ops->protocol_qc_set_volt_cmd(temp_data->data, hvdcp_cmd);
+	if (ops && ops->protocol_qc_set_volt_cmd)
+		ret = ops->protocol_qc_set_volt_cmd(ref.data, hvdcp_cmd);
+	mca_callback_put(&qc_callbacks, &ref);
+	return ret;
 }
 EXPORT_SYMBOL(protocol_class_qc_set_volt_cmd);
 
 static int protocol_class_qc_get_adapter_type(void *data, int *type)
 {
-	return protocol_class_qc_get_qc_type(g_cur_port, type);
+	return protocol_class_qc_get_qc_type(TYPEC_PORT_0, type);
 }
 
 static int protocol_class_qc_set_volt_and_curr(void *data, int volt, int curr)
 {
-	return protocol_class_qc_set_volt(g_cur_port, volt);
+	return protocol_class_qc_set_volt(TYPEC_PORT_0, volt);
 }
 
 int protocol_class_qc_register_ops(unsigned int port_num, struct protocol_class_qc_ops *ops, void *data)
 {
-	if (port_num >= TYPEC_PORT_MAX || !ops)
-		return -1;
-
-	g_protocol_qc_data[port_num].ops = ops;
-	g_protocol_qc_data[port_num].data = data;
-
-	return 0;
+	return mca_callback_register(&qc_callbacks, port_num, ops, data);
 }
 EXPORT_SYMBOL(protocol_class_qc_register_ops);
+
+int protocol_class_qc_unregister_ops(unsigned int port_num, struct protocol_class_qc_ops *ops, void *data)
+{
+	return mca_callback_unregister(&qc_callbacks, port_num, ops, data);
+}
+EXPORT_SYMBOL_GPL(protocol_class_qc_unregister_ops);
 
 struct adapter_protocol_class_ops g_protocol_qc_ops = {
 	.get_adapter_type = protocol_class_qc_get_adapter_type,
@@ -126,19 +124,12 @@ struct adapter_protocol_class_ops g_protocol_qc_ops = {
 
 static int protocol_qc_class_probe(struct platform_device *pdev)
 {
-	int ret;
-
-	ret = protocol_class_register_ops(ADAPTER_PROTOCOL_QC, &g_protocol_qc_ops, NULL);
-	if (ret)
-		return ret;
-
-	g_cur_port = TYPEC_PORT_0;
-
-	return ret;
+	return protocol_class_register_ops(ADAPTER_PROTOCOL_QC, &g_protocol_qc_ops, pdev);
 }
 
 static int protocol_qc_class_remove(struct platform_device *pdev)
 {
+	protocol_class_unregister_ops(ADAPTER_PROTOCOL_QC, &g_protocol_qc_ops, pdev);
 	return 0;
 }
 

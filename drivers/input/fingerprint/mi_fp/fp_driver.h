@@ -230,7 +230,10 @@ struct fp_device {
 	struct platform_device *driver_device;
 #endif
 
-	struct workqueue_struct *screen_state_wq;
+	void *panel_cookie;
+#if IS_ENABLED(CONFIG_FP_HAVE_MULTI_SCREEN)
+	void *secondary_panel_cookie;
+#endif
 	struct delayed_work screen_state_dw;
 	struct wakeup_source *wakesrc;
 	struct input_dev *input;

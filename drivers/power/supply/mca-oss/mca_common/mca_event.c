@@ -16,6 +16,7 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/ctype.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/device.h>
@@ -26,266 +27,202 @@
 #include <mca/common/mca_sysfs.h>
 #include <mca/common/mca_event.h>
 
-struct mca_event_dev {
-	struct device *dev;
-	struct kobject *sysfs_ne;
-	struct mutex block_notify_mutex;
-};
-
-enum mca_event_sysfs_list {
-	MCA_EVENT_SYSFS_TRIGGER = 0,
-};
-
-static struct mca_event_dev *g_mca_event_dev;
-static struct blocking_notifier_head g_mca_event_bnh[MCA_EVENT_TYPE_END];
+static struct blocking_notifier_head mca_chains[MCA_EVENT_TYPE_END];
+static DEFINE_MUTEX(mca_notify_lock);
+static DEFINE_MUTEX(mca_event_dev_lock);
+static struct device *mca_event_dev;
 
 int mca_event_block_notify_register(unsigned int type,
 				    struct notifier_block *nb)
 {
-	if (!g_mca_event_dev)
-		return -1;
-
-	if (type >= MCA_EVENT_TYPE_END)
-		return 0;
-
-	if (!nb)
-		return 0;
-
-	return blocking_notifier_chain_register(&g_mca_event_bnh[type], nb);
+	if (type >= MCA_EVENT_TYPE_END || !nb || !nb->notifier_call)
+		return -EINVAL;
+	return blocking_notifier_chain_register(&mca_chains[type], nb);
 }
 EXPORT_SYMBOL(mca_event_block_notify_register);
 
 int mca_event_block_notify_unregister(unsigned int type,
 				      struct notifier_block *nb)
 {
-	if (!g_mca_event_dev)
-		return -1;
-
-	if (type >= MCA_EVENT_TYPE_END)
-		return 0;
-
-	if (!nb)
-		return 0;
-
-	return blocking_notifier_chain_unregister(&g_mca_event_bnh[type], nb);
+	if (type >= MCA_EVENT_TYPE_END || !nb)
+		return -EINVAL;
+	return blocking_notifier_chain_unregister(&mca_chains[type], nb);
 }
 EXPORT_SYMBOL(mca_event_block_notify_unregister);
 
-void mca_event_block_notify(unsigned int type, unsigned long event, void *data)
+void mca_event_block_notify(unsigned int type,
+			    unsigned long event, void *data)
 {
-	struct mca_event_dev *l_dev = g_mca_event_dev;
-
-	if (type >= MCA_EVENT_TYPE_END || !g_mca_event_dev)
+	if (type >= MCA_EVENT_TYPE_END)
 		return;
-
-	/* make sure notfiy seq */
-	mutex_lock(&l_dev->block_notify_mutex);
-	pr_info("receive blocking event type=%u event=%lu\n", type, event);
-	blocking_notifier_call_chain(&g_mca_event_bnh[type], event, data);
-	mutex_unlock(&l_dev->block_notify_mutex);
+	mutex_lock(&mca_notify_lock);
+	blocking_notifier_call_chain(&mca_chains[type], event, data);
+	mutex_unlock(&mca_notify_lock);
 }
 EXPORT_SYMBOL(mca_event_block_notify);
 
-void mca_event_report_uevent(const struct mca_event_notify_data *n_data)
+/* One bounded KEY=value entry or legacy bare event token, no embedded NUL or line break. */
+static int mca_event_format(const struct mca_event_notify_data *data, char *buf)
 {
-	char uevent_buf[MCA_EVENT_NOTIFY_SIZE] = { 0 };
-	char *envp[2] = { uevent_buf, NULL };
+	int i, equals = -1;
+
+	if (!data || !data->event || data->event_len <= 0 ||
+	    data->event_len >= MCA_EVENT_NOTIFY_SIZE)
+		return -EINVAL;
+	for (i = 0; i < data->event_len; i++) {
+		unsigned char c = data->event[i];
+
+		if (!c || c == '\n' || c == '\r')
+			return -EINVAL;
+		if (equals < 0) {
+			if (c == '=')
+				equals = i;
+			else if (!isalnum(c) && c != '_')
+				return -EINVAL;
+		}
+	}
+	if (equals == 0)
+		return -EINVAL;
+	memcpy(buf, data->event, data->event_len);
+	buf[data->event_len] = '\0';
+	return 0;
+}
+
+static int mca_event_send_env(char **envp)
+{
+	struct device *dev;
 	int ret;
-	struct mca_event_dev *l_dev = g_mca_event_dev;
 
-	if (!l_dev || !l_dev->sysfs_ne) {
-		pr_err("l_dev or sysfs_ne is null\n");
-		return;
-	}
+	mutex_lock(&mca_event_dev_lock);
+	dev = get_device(mca_event_dev);
+	mutex_unlock(&mca_event_dev_lock);
+	if (!dev)
+		return -ENODEV;
 
-	if (!n_data || !n_data->event) {
-		pr_err("n_data or event is null\n");
-		return;
-	}
+	ret = kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
+	put_device(dev);
+	return ret;
+}
 
-	if (n_data->event_len >= MCA_EVENT_NOTIFY_SIZE) {
-		pr_err("event_len is invalid\n");
-		return;
-	}
+static int mca_event_send_one(const struct mca_event_notify_data *data)
+{
+	char buf[MCA_EVENT_NOTIFY_SIZE];
+	char *envp[] = { buf, NULL };
+	int ret = mca_event_format(data, buf);
 
-	memcpy(uevent_buf, n_data->event, n_data->event_len);
-	pr_info("receive uevent_buf %d,%s\n", n_data->event_len, uevent_buf);
+	return ret ? ret : mca_event_send_env(envp);
+}
 
-	ret = kobject_uevent_env(l_dev->sysfs_ne, KOBJ_CHANGE, envp);
-	if (ret < 0)
-		pr_err("notify uevent fail, ret=%d\n", ret);
+void mca_event_report_uevent(const struct mca_event_notify_data *data)
+{
+	int ret = mca_event_send_one(data);
+
+	if (ret)
+		pr_warn_ratelimited("MCA uevent failed: %d\n", ret);
 }
 EXPORT_SYMBOL(mca_event_report_uevent);
 
-void mca_event_report_multiple_uevent(const struct mca_event_notify_data *n_data,
+static int mca_event_send_multiple(const struct mca_event_notify_data *data,
+				   unsigned int num)
+{
+	char (*values)[MCA_EVENT_NOTIFY_SIZE];
+	char **envp;
+	unsigned int i;
+	int ret = -ENOMEM;
+
+	if (!data || !num || num >= UEVENT_NUM_ENVP)
+		return -EINVAL;
+	values = kmalloc_array(num, sizeof(*values), GFP_KERNEL);
+	if (!values)
+		return -ENOMEM;
+	envp = kcalloc(num + 1, sizeof(*envp), GFP_KERNEL);
+	if (envp) {
+		for (i = 0; i < num; i++) {
+			ret = mca_event_format(&data[i], values[i]);
+			if (ret)
+				goto out;
+			envp[i] = values[i];
+		}
+		ret = mca_event_send_env(envp);
+	}
+out:
+	kfree(envp);
+	kfree(values);
+	return ret;
+}
+
+void mca_event_report_multiple_uevent(const struct mca_event_notify_data *data,
 				      unsigned int num)
 {
-	char *uevent_buf = NULL;
-	char **envp = NULL;
-	int ret, i;
-	struct mca_event_dev *l_dev = g_mca_event_dev;
+	int ret = mca_event_send_multiple(data, num);
 
-	if (!l_dev || !l_dev->sysfs_ne) {
-		pr_err("l_dev or sysfs_ne is null\n");
-		return;
-	}
-
-	if (!n_data || (int)num < 1) {
-		pr_err("n_data or num is invalid\n");
-		return;
-	}
-
-	uevent_buf = kmalloc((size_t)num * MCA_EVENT_NOTIFY_SIZE, GFP_KERNEL);
-	if (!uevent_buf)
-		return;
-
-	envp = kmalloc((size_t)(num + 1) * sizeof(char *), GFP_KERNEL);
-	if (!envp) {
-		kfree(uevent_buf);
-		return;
-	}
-
-	for (i = 0; i < (int)num; i++) {
-		if (!n_data[i].event) {
-			pr_err("event is null\n");
-			goto out;
-		}
-
-		if (n_data[i].event_len >= MCA_EVENT_NOTIFY_SIZE) {
-			pr_err("event_len is invalid\n");
-			goto out;
-		}
-
-		memcpy(uevent_buf + i * MCA_EVENT_NOTIFY_SIZE, n_data[i].event,
-		       n_data[i].event_len);
-		pr_info("receive uevent_buf %d,%d,%s\n", i, n_data[i].event_len,
-			uevent_buf + i * MCA_EVENT_NOTIFY_SIZE);
-		envp[i] = uevent_buf + i * MCA_EVENT_NOTIFY_SIZE;
-	}
-	envp[num] = NULL;
-
-	ret = kobject_uevent_env(l_dev->sysfs_ne, KOBJ_CHANGE, envp);
-	if (ret < 0)
-		pr_err("notify uevent fail, ret=%d\n", ret);
-
-out:
-	kfree(uevent_buf);
-	kfree(envp);
+	if (ret)
+		pr_warn_ratelimited("MCA uevents failed: %d\n", ret);
 }
 EXPORT_SYMBOL(mca_event_report_multiple_uevent);
 
-#if defined(CONFIG_SYSFS)
-static ssize_t mca_event_sysfs_store(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf, size_t count);
+#ifdef CONFIG_SYSFS
+static ssize_t trigger_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct mca_event_notify_data data;
+	char value[MCA_EVENT_NOTIFY_SIZE];
+	char *envp[] = { value, NULL };
+	size_t len = count;
+	int ret;
 
-static struct mca_sysfs_attr_info mca_event_sysfs_field_tbl[] = {
-	mca_sysfs_attr_wo(mca_event_sysfs, 0220, MCA_EVENT_SYSFS_TRIGGER,
-			  trigger),
+	if (!count || count >= MCA_EVENT_WR_BUF_SIZE)
+		return -EINVAL;
+	if (buf[len - 1] == '\n')
+		len--;
+	data.event = buf;
+	data.event_len = (int)len;
+	ret = mca_event_format(&data, value);
+	if (!ret)
+		ret = kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
+	return ret ? ret : (ssize_t)count;
+}
+static DEVICE_ATTR(trigger, 0220, NULL, trigger_store);
+static struct attribute *mca_event_attrs[] = {
+	&dev_attr_trigger.attr, NULL,
 };
-
-#define MCA_EVENT_SYSFS_ATTRS_SIZE ARRAY_SIZE(mca_event_sysfs_field_tbl)
-
-static struct attribute *mca_event_sysfs_attrs[MCA_EVENT_SYSFS_ATTRS_SIZE + 1];
-
-static const struct attribute_group mca_event_sysfs_attr_group = {
-	.attrs = mca_event_sysfs_attrs,
+static const struct attribute_group mca_event_group = {
+	.attrs = mca_event_attrs,
 };
-
-static ssize_t mca_event_sysfs_store(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf, size_t count)
-{
-	struct mca_sysfs_attr_info *info = NULL;
-	struct mca_event_dev *l_dev = g_mca_event_dev;
-	struct mca_event_notify_data n_data;
-
-	if (!l_dev)
-		return -1;
-
-	info = mca_sysfs_lookup_attr(attr->attr.name, mca_event_sysfs_field_tbl,
-				     MCA_EVENT_SYSFS_ATTRS_SIZE);
-	if (!info)
-		return -1;
-
-	switch (info->sysfs_attr_name) {
-	case MCA_EVENT_SYSFS_TRIGGER:
-		if (count >= MCA_EVENT_WR_BUF_SIZE)
-			return -1;
-
-		n_data.event = buf;
-		n_data.event_len = count;
-		mca_event_report_uevent(&n_data);
-		break;
-	default:
-		break;
-	}
-
-	return count;
-}
-
-static struct device *mca_event_sysfs_create_group(void)
-{
-	mca_sysfs_init_attrs(mca_event_sysfs_attrs, mca_event_sysfs_field_tbl,
-			     MCA_EVENT_SYSFS_ATTRS_SIZE);
-	return mca_sysfs_create_group("xm_power", "mca_event",
-				      &mca_event_sysfs_attr_group);
-}
-
-static void mca_event_sysfs_remove_group(struct device *dev)
-{
-	mca_sysfs_remove_group("xm_power", dev, &mca_event_sysfs_attr_group);
-}
-#else
-static inline struct device *mca_event_sysfs_create_group(void)
-{
-	return NULL;
-}
-
-static inline void mca_event_sysfs_remove_group(struct device *dev)
-{
-}
-#endif /* CONFIG_SYSFS */
-
-static void mca_event_block_notify_init(void)
-{
-	int i;
-
-	for (i = 0; i < MCA_EVENT_TYPE_END; i++)
-		BLOCKING_INIT_NOTIFIER_HEAD(&g_mca_event_bnh[i]);
-}
+#endif
 
 static int __init mca_event_init(void)
 {
-	struct mca_event_dev *l_dev = NULL;
+	int i;
+#ifdef CONFIG_SYSFS
+	struct device *dev;
+#endif
 
-	l_dev = kzalloc(sizeof(*l_dev), GFP_KERNEL);
-	if (!l_dev)
-		return -ENOMEM;
-
-	mca_event_block_notify_init();
-	mutex_init(&l_dev->block_notify_mutex);
-	l_dev->dev = mca_event_sysfs_create_group();
-	if (l_dev->dev)
-		l_dev->sysfs_ne = &l_dev->dev->kobj;
-
-	g_mca_event_dev = l_dev;
-
+	for (i = 0; i < MCA_EVENT_TYPE_END; i++)
+		BLOCKING_INIT_NOTIFIER_HEAD(&mca_chains[i]);
+#ifdef CONFIG_SYSFS
+	dev = mca_sysfs_create_group("xm_power", "mca_event", &mca_event_group);
+	if (IS_ERR_OR_NULL(dev))
+		return dev ? PTR_ERR(dev) : -ENODEV;
+	mutex_lock(&mca_event_dev_lock);
+	mca_event_dev = dev;
+	mutex_unlock(&mca_event_dev_lock);
+#endif
 	return 0;
 }
 
 static void __exit mca_event_exit(void)
 {
-	struct mca_event_dev *l_dev = g_mca_event_dev;
+#ifdef CONFIG_SYSFS
+	struct device *dev;
 
-	if (!l_dev)
-		return;
-
-	mca_event_sysfs_remove_group(l_dev->dev);
-	kfree(l_dev);
-	g_mca_event_dev = NULL;
+	mutex_lock(&mca_event_dev_lock);
+	dev = mca_event_dev;
+	mca_event_dev = NULL;
+	mutex_unlock(&mca_event_dev_lock);
+	mca_sysfs_remove_group("xm_power", dev, &mca_event_group);
+#endif
 }
-
 module_init(mca_event_init);
 module_exit(mca_event_exit);
 

@@ -20,6 +20,10 @@ struct platform_class_loadsw_ops {
 int platform_class_loadsw_register_ops(unsigned int role,
 				       struct platform_class_loadsw_ops *ops,
 				       void *data);
+/* Call from removal context, outside provider callbacks. */
+int platform_class_loadsw_unregister_ops(unsigned int role,
+				       struct platform_class_loadsw_ops *ops,
+				       void *data);
 int platform_class_loadsw_get_present(unsigned int role, bool *present);
 int platform_class_loadsw_get_ibat_limit(unsigned int role, int *ibat_limit);
 int platform_class_loadsw_set_ibat_limit(unsigned int role, int val);

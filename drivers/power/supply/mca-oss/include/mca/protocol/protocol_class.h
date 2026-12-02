@@ -113,6 +113,7 @@ struct adapter_protocol_class_ops {
 };
 
 int protocol_class_register_ops(unsigned int protocol, struct adapter_protocol_class_ops *ops, void *data);
+int protocol_class_unregister_ops(unsigned int protocol, struct adapter_protocol_class_ops *ops, void *data);
 int protocol_class_set_adapter_verified(unsigned int protocol, int verified);
 int protocol_class_get_adapter_verified(unsigned int protocol, int *verified);
 int protocol_class_get_adapter_max_power(unsigned int protocol, unsigned int *max_power);

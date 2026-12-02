@@ -18,6 +18,9 @@
  */
 #include <linux/kernel.h>
 #include <linux/string.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/srcu.h>
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -33,10 +36,7 @@
 #define MCA_CP_MAX_NUM 3
 #define STRING_MAX_LEN 200
 
-#define platform_cp_ops_invalid(data, name) \
-	(!data || !data->ops || !data->ops->name)
-
-struct platform_cp_class_ops_data {
+struct cp_provider {
 	struct platform_class_cp_ops *ops;
 	void *data;
 };
@@ -47,10 +47,10 @@ struct platform_cp_dev {
 	const char *cp_dir_list[MCA_CP_MAX_NUM];
 	struct device *sysfs_dev[MCA_CP_MAX_NUM];
 	int cp_dev_index[MCA_CP_MAX_NUM];
-	int force_fsw;
 };
 
-static struct platform_cp_dev *g_platform_cp_dev;
+static DEFINE_MUTEX(cp_fsw_lock);
+static bool cp_fsw_forced;
 
 union platform_cp_propval {
 	unsigned int uintval;
@@ -78,441 +78,471 @@ enum platform_cp_attr_list {
 	CP_PROP_WORK_MODE,
 };
 
-static struct platform_cp_class_ops_data g_platform_cp_data[CP_ROLE_MAX];
+/* A provider may sleep or call back into the class from another operation. */
+static struct cp_provider __rcu *cp_providers[CP_ROLE_MAX];
+static DEFINE_MUTEX(cp_providers_lock);
+DEFINE_STATIC_SRCU(cp_srcu);
 
-static inline struct platform_cp_class_ops_data *
-platform_cp_class_get_ic_ops(unsigned int role)
+static struct cp_provider *cp_provider_get(unsigned int role, int *idx)
 {
-	if (role >= CP_ROLE_MAX || g_platform_cp_data[role].ops == NULL)
+	*idx = srcu_read_lock(&cp_srcu);
+	if (role >= CP_ROLE_MAX)
 		return NULL;
-
-	return &g_platform_cp_data[role];
+	return srcu_dereference(cp_providers[role], &cp_srcu);
 }
 
 int platform_class_cp_register_ops(unsigned int role,
-				   struct platform_class_cp_ops *ops,
-				   void *data)
+		struct platform_class_cp_ops *ops, void *data)
 {
-	if (role >= CP_ROLE_MAX || !data || !ops)
+	struct cp_provider *provider;
+
+	if (role >= CP_ROLE_MAX || !ops || !data)
 		return -EOPNOTSUPP;
-
-	g_platform_cp_data[role].data = data;
-	g_platform_cp_data[role].ops = ops;
-
+	provider = kmalloc(sizeof(*provider), GFP_KERNEL);
+	if (!provider)
+		return -ENOMEM;
+	provider->ops = ops;
+	provider->data = data;
+	mutex_lock(&cp_providers_lock);
+	if (rcu_access_pointer(cp_providers[role])) {
+		mutex_unlock(&cp_providers_lock);
+		kfree(provider);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(cp_providers[role], provider);
+	mutex_unlock(&cp_providers_lock);
 	return 0;
 }
 EXPORT_SYMBOL(platform_class_cp_register_ops);
 
+int platform_class_cp_unregister_ops(unsigned int role,
+		struct platform_class_cp_ops *ops, void *data)
+{
+	struct cp_provider *provider;
+
+	if (role >= CP_ROLE_MAX || !ops || !data)
+		return -EINVAL;
+	mutex_lock(&cp_providers_lock);
+	provider = rcu_dereference_protected(cp_providers[role],
+					     lockdep_is_held(&cp_providers_lock));
+	if (!provider || provider->ops != ops || provider->data != data) {
+		mutex_unlock(&cp_providers_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(cp_providers[role], NULL);
+	mutex_unlock(&cp_providers_lock);
+	synchronize_srcu(&cp_srcu);
+	kfree(provider);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(platform_class_cp_unregister_ops);
+
 int platform_class_cp_set_charging_enable(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_enable))
-		return -1;
-
-	return temp_data->ops->cp_set_enable(en, temp_data->data);
+	if (provider && provider->ops->cp_set_enable)
+		ret = provider->ops->cp_set_enable(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_charging_enable);
 
 int platform_class_cp_get_charging_enabled(unsigned int role, bool *en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_enabled))
-		return -1;
-
-	return temp_data->ops->cp_get_enabled(en, temp_data->data);
+	if (provider && provider->ops->cp_get_enabled)
+		ret = provider->ops->cp_get_enabled(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_charging_enabled);
 
 int platform_class_cp_set_present(unsigned int role, bool present)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_present))
-		return -1;
-
-	return temp_data->ops->cp_set_present(present, temp_data->data);
+	if (provider && provider->ops->cp_set_present)
+		ret = provider->ops->cp_set_present(present, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_present);
 
 int platform_class_cp_set_revchg(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data = platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_revchg))
-		return -1;
-
-	return temp_data->ops->cp_set_revchg(en, temp_data->data);
+	if (provider && provider->ops->cp_set_revchg)
+		ret = provider->ops->cp_set_revchg(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_revchg);
 
 int platform_class_cp_set_adjustadble_timeout(unsigned int role, int timeout)
 {
-	struct platform_cp_class_ops_data *temp_data = platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_adjustadble_timeout))
-		return -1;
-
-	return temp_data->ops->cp_set_adjustadble_timeout(timeout, temp_data->data);
+	if (provider && provider->ops->cp_set_adjustadble_timeout)
+		ret = provider->ops->cp_set_adjustadble_timeout(timeout, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_adjustadble_timeout);
 
 int platform_class_cp_get_vbus_present(unsigned int role, bool *present)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_vbus_present))
-		return -1;
-
-	return temp_data->ops->cp_get_vbus_present(present, temp_data->data);
+	if (provider && provider->ops->cp_get_vbus_present)
+		ret = provider->ops->cp_get_vbus_present(present, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_vbus_present);
 
 int platform_class_cp_get_present(unsigned int role, bool *present)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_present))
-		return -1;
-
-	return temp_data->ops->cp_get_present(present, temp_data->data);
+	if (provider && provider->ops->cp_get_present)
+		ret = provider->ops->cp_get_present(present, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_present);
 
 int platform_class_cp_get_battery_present(unsigned int role, bool *present)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_battery_present))
-		return -1;
-
-	return temp_data->ops->cp_get_battery_present(present, temp_data->data);
+	if (provider && provider->ops->cp_get_battery_present)
+		ret = provider->ops->cp_get_battery_present(present, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_battery_present);
 
 int platform_class_cp_get_battery_voltage(unsigned int role, int *vbat)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_battery_voltage))
-		return -1;
-
-	return temp_data->ops->cp_get_battery_voltage(vbat, temp_data->data);
+	if (provider && provider->ops->cp_get_battery_voltage)
+		ret = provider->ops->cp_get_battery_voltage(vbat, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_battery_voltage);
 
 int platform_class_cp_get_battery_current(unsigned int role, int *ibat)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_battery_current))
-		return -1;
-
-	return temp_data->ops->cp_get_battery_current(ibat, temp_data->data);
+	if (provider && provider->ops->cp_get_battery_current)
+		ret = provider->ops->cp_get_battery_current(ibat, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_battery_current);
 
 int platform_class_cp_get_battery_temperature(unsigned int role, int *tbat)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_battery_temperature))
-		return -1;
-
-	return temp_data->ops->cp_get_battery_temperature(tbat,
-							  temp_data->data);
+	if (provider && provider->ops->cp_get_battery_temperature)
+		ret = provider->ops->cp_get_battery_temperature(tbat, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_battery_temperature);
 
 int platform_class_cp_get_bus_voltage(unsigned int role, int *vbus)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_bus_voltage))
-		return -1;
-
-	return temp_data->ops->cp_get_bus_voltage(vbus, temp_data->data);
+	if (provider && provider->ops->cp_get_bus_voltage)
+		ret = provider->ops->cp_get_bus_voltage(vbus, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_bus_voltage);
 
 int platform_class_cp_get_bus_current(unsigned int role, int *ibus)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_bus_current))
-		return -1;
-
-	return temp_data->ops->cp_get_bus_current(ibus, temp_data->data);
+	if (provider && provider->ops->cp_get_bus_current)
+		ret = provider->ops->cp_get_bus_current(ibus, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_bus_current);
 
 int platform_class_cp_get_bus_temperature(unsigned int role, int *tbus)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_bus_temperature))
-		return -1;
-
-	return temp_data->ops->cp_get_bus_temperature(tbus, temp_data->data);
+	if (provider && provider->ops->cp_get_bus_temperature)
+		ret = provider->ops->cp_get_bus_temperature(tbus, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_bus_temperature);
 
 int platform_class_cp_get_die_temperature(unsigned int role, int *tdie)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_die_temperature))
-		return -1;
-
-	return temp_data->ops->cp_get_die_temperature(tdie, temp_data->data);
+	if (provider && provider->ops->cp_get_die_temperature)
+		ret = provider->ops->cp_get_die_temperature(tdie, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_die_temperature);
 
 int platform_class_cp_get_alarm_status(unsigned int role, int *alarm_status)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_alarm_status))
-		return -1;
-
-	return temp_data->ops->cp_get_alarm_status(alarm_status,
-						   temp_data->data);
+	if (provider && provider->ops->cp_get_alarm_status)
+		ret = provider->ops->cp_get_alarm_status(alarm_status, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_alarm_status);
 
 int platform_class_cp_get_fault_status(unsigned int role, int *fault_status)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_fault_status))
-		return -1;
-
-	return temp_data->ops->cp_get_fault_status(fault_status,
-						   temp_data->data);
+	if (provider && provider->ops->cp_get_fault_status)
+		ret = provider->ops->cp_get_fault_status(fault_status, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_fault_status);
 
 int platform_class_cp_get_bus_error_status(unsigned int role, int *error_status)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_bus_error_status))
-		return -1;
-
-	return temp_data->ops->cp_get_bus_error_status(error_status,
-						       temp_data->data);
+	if (provider && provider->ops->cp_get_bus_error_status)
+		ret = provider->ops->cp_get_bus_error_status(error_status, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_bus_error_status);
 
 int platform_class_cp_get_reg_status(unsigned int role, int *reg_status)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_reg_status))
-		return -1;
-
-	return temp_data->ops->cp_get_reg_status(reg_status, temp_data->data);
+	if (provider && provider->ops->cp_get_reg_status)
+		ret = provider->ops->cp_get_reg_status(reg_status, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_reg_status);
 
 int platform_class_cp_set_mode(unsigned int role, int mode)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_mode))
-		return -1;
-
-	return temp_data->ops->cp_set_mode(mode, temp_data->data);
+	if (provider && provider->ops->cp_set_mode)
+		ret = provider->ops->cp_set_mode(mode, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_mode);
 
 int platform_class_cp_get_mode(unsigned int role, int *mode)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_mode))
-		return -1;
-
-	return temp_data->ops->cp_get_mode(mode, temp_data->data);
+	if (provider && provider->ops->cp_get_mode)
+		ret = provider->ops->cp_get_mode(mode, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_mode);
 
 int platform_class_cp_device_init(unsigned int role, int value)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_device_init))
-		return -1;
-
-	return temp_data->ops->cp_device_init(value, temp_data->data);
+	if (provider && provider->ops->cp_device_init)
+		ret = provider->ops->cp_device_init(value, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_device_init);
 
 int platform_class_cp_enable_adc(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_adc))
-		return -1;
-
-	return temp_data->ops->cp_enable_adc(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_adc)
+		ret = provider->ops->cp_enable_adc(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_adc);
 
 int platform_class_cp_get_bypass_support(unsigned int role, bool *status)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_bypass_support))
-		return -1;
-
-	return temp_data->ops->cp_get_bypass_support(status, temp_data->data);
+	if (provider && provider->ops->cp_get_bypass_support)
+		ret = provider->ops->cp_get_bypass_support(status, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_bypass_support);
 
 int platform_class_cp_dump_register(unsigned int role)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_dump_register))
-		return -1;
-
-	return temp_data->ops->cp_dump_register(temp_data->data);
+	if (provider && provider->ops->cp_dump_register)
+		ret = provider->ops->cp_dump_register(provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_dump_register);
 
 int platform_class_cp_get_chip_vendor(unsigned int role, int *chip_vendor)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_chip_vendor))
-		return -1;
-
-	return temp_data->ops->cp_get_chip_vendor(chip_vendor, temp_data->data);
+	if (provider && provider->ops->cp_get_chip_vendor)
+		ret = provider->ops->cp_get_chip_vendor(chip_vendor, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_chip_vendor);
 
 int platform_class_cp_get_probe_ok(unsigned int role)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_probe_ok))
-		return -1;
-
-	return temp_data->ops->cp_get_probe_ok(temp_data->data);
+	if (provider && provider->ops->cp_get_probe_ok)
+		ret = provider->ops->cp_get_probe_ok(provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_probe_ok);
 
 int platform_class_cp_get_int_stat(unsigned int role, int channel, bool *result)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_int_stat))
-		return -1;
-
-	return temp_data->ops->cp_get_int_stat(channel, result,
-					       temp_data->data);
+	if (provider && provider->ops->cp_get_int_stat)
+		ret = provider->ops->cp_get_int_stat(channel, result, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_int_stat);
 
 int platform_class_cp_enable_acdrv_manual(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_acdrv_manual))
-		return -1;
-
-	return temp_data->ops->cp_enable_acdrv_manual(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_acdrv_manual)
+		ret = provider->ops->cp_enable_acdrv_manual(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_acdrv_manual);
 
 int platform_class_cp_enable_wpcgate(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_wpcgate))
-		return -1;
-
-	return temp_data->ops->cp_enable_wpcgate(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_wpcgate)
+		ret = provider->ops->cp_enable_wpcgate(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_wpcgate);
 
 int platform_class_cp_enable_ovpgate(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_ovpgate))
-		return -1;
-
-	return temp_data->ops->cp_enable_ovpgate(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_ovpgate)
+		ret = provider->ops->cp_enable_ovpgate(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_ovpgate);
 
 int platform_class_cp_enable_ovpgate_with_check(unsigned int role,
 						int type_temp, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_ovpgate_with_check))
-		return -1;
-
-	return temp_data->ops->cp_enable_ovpgate_with_check(type_temp, en,
-							    temp_data->data);
+	if (provider && provider->ops->cp_enable_ovpgate_with_check)
+		ret = provider->ops->cp_enable_ovpgate_with_check(type_temp, en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_ovpgate_with_check);
 
 int platform_class_cp_get_ovpgate_status(unsigned int role, bool *en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_ovpgate_status))
-		return -1;
-
-	return temp_data->ops->cp_get_ovpgate_status(en, temp_data->data);
+	if (provider && provider->ops->cp_get_ovpgate_status)
+		ret = provider->ops->cp_get_ovpgate_status(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_ovpgate_status);
 
 int platform_class_cp_get_usb_voltage(unsigned int role, int *vusb)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_usb_voltage))
-		return -1;
-
-	return temp_data->ops->cp_get_usb_voltage(vusb, temp_data->data);
+	if (provider && provider->ops->cp_get_usb_voltage)
+		ret = provider->ops->cp_get_usb_voltage(vusb, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_usb_voltage);
 
@@ -556,215 +586,215 @@ EXPORT_SYMBOL(platform_class_cp_get_ibus_total);
 
 int platform_class_cp_get_errorhl_stat(unsigned int role, int *stat)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_errorhl_stat))
-		return -1;
-
-	return temp_data->ops->cp_get_errorhl_stat(stat, temp_data->data);
+	if (provider && provider->ops->cp_get_errorhl_stat)
+		ret = provider->ops->cp_get_errorhl_stat(stat, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_errorhl_stat);
 
 int platform_class_cp_enable_busucp(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_busucp))
-		return -1;
-
-	return temp_data->ops->cp_enable_busucp(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_busucp)
+		ret = provider->ops->cp_enable_busucp(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_busucp);
 
 int platform_class_cp_get_battery_vout(unsigned int role, u32 *val)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_battery_vout))
-		return -1;
-
-	return temp_data->ops->cp_get_battery_vout(val, temp_data->data);
+	if (provider && provider->ops->cp_get_battery_vout)
+		ret = provider->ops->cp_get_battery_vout(val, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_battery_vout);
 
 int platform_class_cp_get_adc_enabled(unsigned int role, bool *en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_adc_enabled))
-		return -1;
-
-	return temp_data->ops->cp_get_adc_enabled(en, temp_data->data);
+	if (provider && provider->ops->cp_get_adc_enabled)
+		ret = provider->ops->cp_get_adc_enabled(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_adc_enabled);
 
 int platform_class_cp_set_busovp(unsigned int role, int val)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_busovp))
-		return -1;
-
-	return temp_data->ops->cp_set_busovp(val, temp_data->data);
+	if (provider && provider->ops->cp_set_busovp)
+		ret = provider->ops->cp_set_busovp(val, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_busovp);
 
 int platform_class_cp_enable_vbus_errorhi(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_vbus_errorhi))
-		return -1;
-
-	return temp_data->ops->cp_enable_vbus_errorhi(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_vbus_errorhi)
+		ret = provider->ops->cp_enable_vbus_errorhi(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_vbus_errorhi);
 
 int platform_class_cp_enable_vbus_errorlo(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_enable_vbus_errorlo))
-		return -1;
-
-	return temp_data->ops->cp_enable_vbus_errorlo(en, temp_data->data);
+	if (provider && provider->ops->cp_enable_vbus_errorlo)
+		ret = provider->ops->cp_enable_vbus_errorlo(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_enable_vbus_errorlo);
 
 int platform_class_cp_set_manual_revchg_mode(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_manual_revchg_mode))
-		return -1;
-
-	return temp_data->ops->cp_set_manual_revchg_mode(en, temp_data->data);
+	if (provider && provider->ops->cp_set_manual_revchg_mode)
+		ret = provider->ops->cp_set_manual_revchg_mode(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_manual_revchg_mode);
 
 int platform_class_cp_set_cp_reverse_mode(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_cp_reverse_mode))
-		return -1;
-
-	return temp_data->ops->cp_set_cp_reverse_mode(en, temp_data->data);
+	if (provider && provider->ops->cp_set_cp_reverse_mode)
+		ret = provider->ops->cp_set_cp_reverse_mode(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_cp_reverse_mode);
 
+static int cp_apply_fsw(unsigned int role, int fsw)
+{
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
+
+	if (provider && provider->ops->cp_set_fsw)
+		ret = provider->ops->cp_set_fsw(fsw, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
+}
 int platform_class_cp_set_fsw(unsigned int role, int fsw)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int ret = 0;
 
-	if (g_platform_cp_dev) {
-		if (g_platform_cp_dev->force_fsw > 0) {
-			mca_log_info("force_fsw has set: %d\n",
-				     g_platform_cp_dev->force_fsw);
-			return 0;
-		} else if (g_platform_cp_dev->force_fsw < 0) {
-			g_platform_cp_dev->force_fsw *= -1;
-		}
-	}
-
-	if (platform_cp_ops_invalid(temp_data, cp_set_fsw))
-		return -1;
-
-	return temp_data->ops->cp_set_fsw(fsw, temp_data->data);
+	mutex_lock(&cp_fsw_lock);
+	if (!cp_fsw_forced)
+		ret = cp_apply_fsw(role, fsw);
+	mutex_unlock(&cp_fsw_lock);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_fsw);
 
-extern int platform_class_cp_set_default_fsw(unsigned int role)
+int platform_class_cp_set_default_fsw(unsigned int role)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_default_fsw))
-		return -1;
-
-	return temp_data->ops->cp_set_default_fsw(temp_data->data);
+	if (provider && provider->ops->cp_set_default_fsw)
+		ret = provider->ops->cp_set_default_fsw(provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_default_fsw);
 
 int platform_class_cp_get_fsw(unsigned int role, int *fsw)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_fsw))
-		return -1;
-
-	return temp_data->ops->cp_get_fsw(fsw, temp_data->data);
+	if (provider && provider->ops->cp_get_fsw)
+		ret = provider->ops->cp_get_fsw(fsw, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_fsw);
 
 int platform_class_cp_get_fsw_step(unsigned int role, int *fsw_step)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_fsw_step))
-		return -1;
-
-	return temp_data->ops->cp_get_fsw_step(fsw_step, temp_data->data);
+	if (provider && provider->ops->cp_get_fsw_step)
+		ret = provider->ops->cp_get_fsw_step(fsw_step, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_fsw_step);
 
 int platform_class_cp_get_tdie(unsigned int role, int *tdie)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_get_tdie))
-		return -1;
-
-	return temp_data->ops->cp_get_tdie(tdie, temp_data->data);
+	if (provider && provider->ops->cp_get_tdie)
+		ret = provider->ops->cp_get_tdie(tdie, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_get_tdie);
 
 int platform_class_cp_set_qb(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_qb))
-		return -1;
-
-	return temp_data->ops->cp_set_qb(en, temp_data->data);
+	if (provider && provider->ops->cp_set_qb)
+		ret = provider->ops->cp_set_qb(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_qb);
 
 int platform_class_cp_set_rcp(unsigned int role, bool en)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_rcp))
-		return -1;
-
-	return temp_data->ops->cp_set_rcp(en, temp_data->data);
+	if (provider && provider->ops->cp_set_rcp)
+		ret = provider->ops->cp_set_rcp(en, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_rcp);
 
 int platform_class_cp_set_pmid2outuvp_th(unsigned int role, int value)
 {
-	struct platform_cp_class_ops_data *temp_data =
-		platform_cp_class_get_ic_ops(role);
+	int idx, ret = -1;
+	struct cp_provider *provider = cp_provider_get(role, &idx);
 
-	if (platform_cp_ops_invalid(temp_data, cp_set_pmid2outuvp_th))
-		return -1;
-
-	return temp_data->ops->cp_set_pmid2outuvp_th(value, temp_data->data);
+	if (provider && provider->ops->cp_set_pmid2outuvp_th)
+		ret = provider->ops->cp_set_pmid2outuvp_th(value, provider->data);
+	srcu_read_unlock(&cp_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL(platform_class_cp_set_pmid2outuvp_th);
 
@@ -789,8 +819,8 @@ static int platform_cp_dev_parse_dt(struct platform_cp_dev *cp)
 					    1);
 	mca_log_err("cp dir list max count: %d, %d\n", count, cp->cp_num);
 
-	if (count != cp->cp_num)
-		mca_log_err("cp_num can't match cp_dir_list count\n");
+	if (count < 0 || count > MCA_CP_MAX_NUM || count != cp->cp_num)
+		return -EINVAL;
 
 	for (i = 0; i < count; i++) {
 		ret = mca_parse_dts_string_index(node, "cp-dir-list", i,
@@ -837,8 +867,9 @@ static ssize_t cp_sysfs_show(struct device *dev, struct device_attribute *attr,
 {
 	struct mca_sysfs_attr_info *attr_info;
 	int *cp_index;
-	union platform_cp_propval val;
+	union platform_cp_propval val = { 0 };
 	ssize_t count = 0;
+	int ret;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name, cp_sysfs_field_tbl,
 					  CP_SYSFS_ATTRS_SIZE);
@@ -854,49 +885,76 @@ static ssize_t cp_sysfs_show(struct device *dev, struct device_attribute *attr,
 
 	switch (attr_info->sysfs_attr_name) {
 	case CP_PROP_CHIP_OK:
-		platform_class_cp_get_present(*cp_index, &(val.boolval));
+		ret = platform_class_cp_get_present(*cp_index, &(val.boolval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.boolval);
 		break;
 	case CP_PROP_VBUS:
-		platform_class_cp_enable_adc(*cp_index, true);
-		platform_class_cp_get_bus_voltage(*cp_index, &(val.intval));
+		ret = platform_class_cp_enable_adc(*cp_index, true);
+		if (ret < 0)
+			return ret;
+		ret = platform_class_cp_get_bus_voltage(*cp_index, &(val.intval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case CP_PROP_VUSB:
-		platform_class_cp_enable_adc(*cp_index, true);
-		platform_class_cp_get_usb_voltage(*cp_index, &(val.intval));
+		ret = platform_class_cp_enable_adc(*cp_index, true);
+		if (ret < 0)
+			return ret;
+		ret = platform_class_cp_get_usb_voltage(*cp_index, &(val.intval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case CP_PROP_IBUS:
-		platform_class_cp_enable_adc(*cp_index, true);
-		platform_class_cp_get_bus_current(*cp_index, &(val.intval));
+		ret = platform_class_cp_enable_adc(*cp_index, true);
+		if (ret < 0)
+			return ret;
+		ret = platform_class_cp_get_bus_current(*cp_index, &(val.intval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case CP_PROP_BATT_PRESENT:
-		platform_class_cp_get_battery_present(*cp_index,
-						      (bool *)&(val.uintval));
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.uintval);
+		ret = platform_class_cp_get_battery_present(*cp_index, &val.boolval);
+		if (ret < 0)
+			return ret;
+		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.boolval);
 		break;
 	case CP_PROP_BATT_TEMP:
-		platform_class_cp_get_battery_temperature(*cp_index,
-							  &(val.uintval));
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.uintval);
+		ret = platform_class_cp_get_battery_temperature(*cp_index,
+							  &(val.intval));
+		if (ret < 0)
+			return ret;
+		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case CP_PROP_VPACK:
-		platform_class_cp_enable_adc(*cp_index, true);
-		platform_class_cp_get_battery_voltage(*cp_index, &(val.intval));
+		ret = platform_class_cp_enable_adc(*cp_index, true);
+		if (ret < 0)
+			return ret;
+		ret = platform_class_cp_get_battery_voltage(*cp_index, &(val.intval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case CP_PROP_OVPGATE:
-		platform_class_cp_get_ovpgate_status(*cp_index, &(val.boolval));
+		ret = platform_class_cp_get_ovpgate_status(*cp_index, &(val.boolval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.boolval);
 		break;
 	case CP_PROP_FSW:
-		platform_class_cp_get_fsw(*cp_index, &(val.intval));
+		ret = platform_class_cp_get_fsw(*cp_index, &(val.intval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	case CP_PROP_TDIE:
-		platform_class_cp_get_tdie(*cp_index, &(val.intval));
+		ret = platform_class_cp_get_tdie(*cp_index, &(val.intval));
+		if (ret < 0)
+			return ret;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val.intval);
 		break;
 	default:
@@ -911,6 +969,7 @@ static ssize_t cp_sysfs_store(struct device *dev, struct device_attribute *attr,
 	struct mca_sysfs_attr_info *attr_info;
 	int *cp_index;
 	int val = 0;
+	int ret;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name, cp_sysfs_field_tbl,
 					  CP_SYSFS_ATTRS_SIZE);
@@ -929,15 +988,22 @@ static ssize_t cp_sysfs_store(struct device *dev, struct device_attribute *attr,
 	case CP_PROP_OVPGATE:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
-		platform_class_cp_enable_ovpgate(*cp_index, val);
+		ret = platform_class_cp_enable_ovpgate(*cp_index, val);
+		if (ret < 0)
+			return ret;
 		break;
 	case CP_PROP_FSW:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
-		if (g_platform_cp_dev && val >= 0) {
-			g_platform_cp_dev->force_fsw = -val;
-			platform_class_cp_set_fsw(*cp_index, val);
-		}
+		if (val < 0)
+			return -EINVAL;
+		mutex_lock(&cp_fsw_lock);
+		ret = cp_apply_fsw(*cp_index, val);
+		if (!ret)
+			cp_fsw_forced = val > 0;
+		mutex_unlock(&cp_fsw_lock);
+		if (ret < 0)
+			return ret;
 		break;
 	default:
 		break;
@@ -952,46 +1018,53 @@ static const char *const cp_dev_list[MCA_CP_MAX_NUM] = {
 	[CP_ROLE_THIRD] = "third",
 };
 
-static void cp_sysfs_create_group(struct platform_cp_dev *cp)
+static void cp_sysfs_remove_groups(struct platform_cp_dev *cp)
 {
-	const char *cp_dev_name;
 	int i;
 
-	mca_sysfs_init_attrs(cp_sysfs_attrs, cp_sysfs_field_tbl,
-			     CP_SYSFS_ATTRS_SIZE);
 	for (i = 0; i < cp->cp_num; i++) {
-		if (i > MCA_CP_MAX_NUM) {
-			mca_log_err("cp sysfsdev out of limit\n");
-			return;
-		}
-		cp->sysfs_dev[i] = mca_sysfs_create_group(
-			"xm_power", cp->cp_dir_list[i], &cp_sysfs_attr_group);
 		if (!cp->sysfs_dev[i])
-			mca_log_err("creat cp[%d] sysfs fail\n", i);
+			continue;
+		mca_sysfs_remove_group("xm_power", cp->sysfs_dev[i], &cp_sysfs_attr_group);
+		cp->sysfs_dev[i] = NULL;
 	}
+}
 
+static int cp_sysfs_create_group(struct platform_cp_dev *cp)
+{
+	unsigned long roles = 0;
+	int i, role, ret;
+
+	mca_sysfs_init_attrs(cp_sysfs_attrs, cp_sysfs_field_tbl, CP_SYSFS_ATTRS_SIZE);
 	for (i = 0; i < cp->cp_num; i++) {
-		int j;
+		const char *name = cp->cp_dir_list[i];
+		int selected = -1;
 
-		cp_dev_name = dev_name(cp->sysfs_dev[i]);
-		for (j = 0; j < MCA_CP_MAX_NUM; j++) {
-			if (strstr(cp_dev_name, cp_dev_list[j])) {
-				cp->cp_dev_index[j] = j;
-				dev_set_drvdata(cp->sysfs_dev[i],
-						&cp->cp_dev_index[j]);
-				mca_log_err(
-					"success match cp_dev_name = %s, cp_dev_list[%d]=%s\n",
-					cp_dev_name, j, cp_dev_list[j]);
-				break;
-			}
+		for (role = 0; role < MCA_CP_MAX_NUM; role++) {
+			if (!strstr(name, cp_dev_list[role]))
+				continue;
+			if (selected != -1)
+				goto bad_role;
+			selected = role;
 		}
-
-		if (j >= MCA_CP_MAX_NUM) {
-			dev_set_drvdata(cp->sysfs_dev[j], NULL);
-			mca_log_err("fail match cp_dev_name =%s\n",
-				    cp_dev_name);
+		if (selected < 0 || (roles & BIT(selected)))
+			goto bad_role;
+		roles |= BIT(selected);
+		cp->cp_dev_index[i] = selected;
+		cp->sysfs_dev[i] = mca_sysfs_create_group("xm_power", name, &cp_sysfs_attr_group);
+		if (!cp->sysfs_dev[i]) {
+			ret = -ENODEV;
+			goto fail;
 		}
+		dev_set_drvdata(cp->sysfs_dev[i], &cp->cp_dev_index[i]);
 	}
+	return 0;
+
+bad_role:
+	ret = -EINVAL;
+fail:
+	cp_sysfs_remove_groups(cp);
+	return ret;
 }
 
 static ssize_t platform_cp_sysfs_show(struct device *dev,
@@ -1066,10 +1139,8 @@ static int platform_cp_sysfs_create_group(struct device *dev)
 static int platform_cp_class_probe(struct platform_device *pdev)
 {
 	struct platform_cp_dev *l_dev;
-	static int probe_cnt;
 	int rc = 0;
 
-	mca_log_err("%s begin cnt %d\n", __func__, ++probe_cnt);
 	l_dev = devm_kzalloc(&pdev->dev, sizeof(*l_dev), GFP_KERNEL);
 	if (!l_dev)
 		return -ENOMEM;
@@ -1082,17 +1153,25 @@ static int platform_cp_class_probe(struct platform_device *pdev)
 		return rc;
 	}
 
-	g_platform_cp_dev = l_dev;
-
-	cp_sysfs_create_group(l_dev);
-	platform_cp_sysfs_create_group(l_dev->dev);
-	mca_log_err("%s success %d\n", __func__, ++probe_cnt);
-
-	return 0;
+	rc = cp_sysfs_create_group(l_dev);
+	if (rc)
+		return rc;
+	rc = platform_cp_sysfs_create_group(l_dev->dev);
+	if (rc)
+		cp_sysfs_remove_groups(l_dev);
+	return rc;
 }
 
 static int platform_cp_class_remove(struct platform_device *pdev)
 {
+	struct platform_cp_dev *dev = platform_get_drvdata(pdev);
+
+	mca_sysfs_remove_link_group("charger", "chargerpump", dev->dev,
+				    &platform_cp_sysfs_attr_group);
+	cp_sysfs_remove_groups(dev);
+	mutex_lock(&cp_fsw_lock);
+	cp_fsw_forced = false;
+	mutex_unlock(&cp_fsw_lock);
 	return 0;
 }
 

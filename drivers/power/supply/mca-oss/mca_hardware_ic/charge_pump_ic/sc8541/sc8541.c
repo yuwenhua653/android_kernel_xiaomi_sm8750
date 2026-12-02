@@ -45,6 +45,7 @@ struct sc8541_device {
 	char log_tag[8];
 	int irq_gpio;
 	int irq;
+	bool irq_wake_enabled;
 	int device_id;
 	int chip_vendor;
 
@@ -152,7 +153,7 @@ static int sc8541_get_adc_data(struct sc8541_device *sc, int channel,
 	ret = sc8541_read_reg_locked(sc, SC8541_REG_ADC_BASE + channel * 2,
 				     &hi);
 	if (ret)
-		hi = 0;
+		return ret;
 	ret = sc8541_read_reg_locked(sc, SC8541_REG_ADC_BASE + channel * 2 + 1,
 				     &lo);
 	if (ret)
@@ -814,24 +815,10 @@ static int ops_cp_set_manual_revchg_mode(bool en, void *data)
 		mca_log_err("%s set revchg fail %d, ret %d\n", sc->log_tag, en,
 			    ret);
 
-	if (en) {
-		if (!sc->quick_revchg_ws->active) {
-			mca_log_info("%s awake quick revchg lock\n", sc->log_tag);
-			__pm_stay_awake(sc->quick_revchg_ws);
-		} else {
-			mca_log_info("%s quick revchg Locked, ignore...\n",
-				     sc->log_tag);
-		}
-	} else {
-		if (sc->quick_revchg_ws->active) {
-			mca_log_info("%s Release quick revchg lock\n",
-				     sc->log_tag);
-			__pm_relax(sc->quick_revchg_ws);
-		} else {
-			mca_log_info("%s quick revchg released, ignore...\n",
-				     sc->log_tag);
-		}
-	}
+	if (en)
+		__pm_stay_awake(sc->quick_revchg_ws);
+	else
+		__pm_relax(sc->quick_revchg_ws);
 	return ret;
 }
 
@@ -1027,7 +1014,7 @@ static int sc8541_parse_dt(struct sc8541_device *sc)
 	sc->irq_gpio = of_get_named_gpio(node, "cp-int", 0);
 	if (sc->irq_gpio < 0) {
 		mca_log_err("%s failed to parse irq_gpio\n", sc->log_tag);
-		return -ENODEV;
+		return sc->irq_gpio;
 	}
 
 	mca_parse_dts_u32(node, "bat-ovp-threshold", &sc->bat_ovp, 0x1194);
@@ -1053,7 +1040,7 @@ static int sc8541_detect_device(struct sc8541_device *sc)
 
 	ret = sc8541_read_reg_locked(sc, SC8541_REG_DEVICE_ID, &val);
 	if (ret)
-		val = 0;
+		return ret;
 	sc->device_id = val;
 	mca_log_info("%s sucess read device id = %x\n", sc->log_tag, val);
 	if (val != SC8541_DEVICE_ID_VAL) {
@@ -1087,20 +1074,22 @@ static int sc8541_register_irq(struct sc8541_device *sc)
 		return ret;
 	}
 
-	irq_set_irq_wake(sc->irq, 1);
+	sc->irq_wake_enabled = !enable_irq_wake(sc->irq);
 	return 0;
 }
 
-static void sc8541_register_platform(struct sc8541_device *sc)
+static void sc8541_release_irq(struct sc8541_device *sc)
 {
-	sc8541_update_bits(sc, SC8541_REG_0F, 0x80, 0);
-	platform_class_cp_register_ops(sc->cp_role, &sc8541_chg_ops, sc);
+	if (sc->irq_wake_enabled)
+		disable_irq_wake(sc->irq);
+	free_irq(sc->irq, sc);
+	cancel_delayed_work_sync(&sc->irq_work);
 }
 
 static int sc8541_probe(struct i2c_client *client)
 {
 	struct sc8541_device *sc;
-	int data = 0;
+	int cp_ok[CP_IIC_ERROR_PARAM_MAX] = { -1, -1 };
 	int ret;
 
 	mca_log_err("start\n");
@@ -1123,11 +1112,14 @@ static int sc8541_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	if (sc->cp_role != CP_ROLE_MASTER && sc->cp_role != CP_ROLE_SLAVE)
+		return -EINVAL;
 	ret = sc8541_detect_device(sc);
 	if (ret) {
 		mca_log_err("No sc8541 device found!\n");
-		mca_charge_mievent_report(0x27, &data, 2);
-		return -ENODEV;
+		cp_ok[sc->cp_role] = 0;
+		mca_charge_mievent_report(CHARGE_DFX_CP_ABSENT, cp_ok, ARRAY_SIZE(cp_ok));
+		return ret;
 	}
 
 	sc->chip_vendor = 0;
@@ -1137,17 +1129,28 @@ static int sc8541_probe(struct i2c_client *client)
 	ret = sc8541_init_device(sc);
 	if (ret) {
 		mca_log_err("Failed to init device\n");
-		mca_charge_mievent_report(0x27, &data, 2);
+		cp_ok[sc->cp_role] = 0;
+		mca_charge_mievent_report(CHARGE_DFX_CP_ABSENT, cp_ok, ARRAY_SIZE(cp_ok));
 		return ret;
 	}
+
+	sc->quick_revchg_ws = wakeup_source_register(
+		sc->dev,
+		sc->cp_role ? "sc8541_quick_revchg_slave" :
+			      "sc8541_quick_revchg");
+	if (!sc->quick_revchg_ws)
+		return -ENOMEM;
 
 	ret = sc8541_register_irq(sc);
-	if (ret) {
-		mca_log_err("%s failed to int irq\n", sc->log_tag);
-		return ret;
-	}
-
-	sc8541_register_platform(sc);
+	if (ret)
+		goto unregister_wakeup;
+	ret = sc8541_update_bits(sc, SC8541_REG_0F, 0x80, 0);
+	if (ret)
+		goto release_irq;
+	sc->probe_done = 1;
+	ret = platform_class_cp_register_ops(sc->cp_role, &sc8541_chg_ops, sc);
+	if (ret)
+		goto release_irq;
 
 #ifdef CONFIG_DEBUG_FS
 	reg_info.address = 0;
@@ -1156,21 +1159,24 @@ static int sc8541_probe(struct i2c_client *client)
 				 cp_debugfs_field_tbl, CP_DEBUGFS_ATTRS_SIZE,
 				 sc);
 #endif
-	sc->quick_revchg_ws = wakeup_source_register(
-		sc->dev,
-		sc->cp_role ? "sc8541_quick_revchg_slave" :
-			      "sc8541_quick_revchg");
-
-	sc->probe_done = 1;
 	mca_log_err("%s probe success %d\n", sc->log_tag, 0);
 	return 0;
+
+release_irq:
+	sc8541_release_irq(sc);
+unregister_wakeup:
+	wakeup_source_unregister(sc->quick_revchg_ws);
+	return ret;
 }
 
 static void sc8541_remove(struct i2c_client *client)
 {
 	struct sc8541_device *sc = i2c_get_clientdata(client);
 
+	platform_class_cp_unregister_ops(sc->cp_role, &sc8541_chg_ops, sc);
+	sc8541_release_irq(sc);
 	mca_debugfs_remove_groups(sc);
+	wakeup_source_unregister(sc->quick_revchg_ws);
 	sc8541_update_bits(sc, SC8541_REG_23, SC8541_ADC_EN_MASK, 0);
 	sc->charging_active = 0;
 }
