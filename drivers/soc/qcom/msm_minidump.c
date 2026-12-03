@@ -631,9 +631,9 @@ int msm_minidump_add_region(const struct md_region *entry)
 			goto out;
 		}
 		ret = md_rm_add_region(entry);
-		md_add_elf_header(entry);
 		if (ret)
 			goto out;
+		md_add_elf_header(entry);
 	} else {
 		/* Local table not initialized
 		 * add to pending list, need free after initialized

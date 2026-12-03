@@ -55,14 +55,14 @@
 #include "inc/sc96281_mtp_program.h"
 //#include "inc/sc96281_pgm.h"
 #include "inc/sc96281_firmware.h"
-#include <linux/mca/common/mca_log.h>
-#include <linux/mca/common/mca_event.h>
-#include <linux/mca/common/mca_parse_dts.h>
-#include <linux/mca/common/mca_adsp_glink.h>
-#include <linux/mca/platform/platform_wireless_class.h>
-#include <linux/mca/platform/platform_cp_class.h>
-#include <linux/mca/common/mca_sysfs.h>
-#include <linux/mca/strategy/strategy_class.h>
+#include <mca/common/mca_log.h>
+#include <mca/common/mca_event.h>
+#include <mca/common/mca_parse_dts.h>
+#include <mca/common/mca_adsp_glink.h>
+#include <mca/platform/platform_wireless_class.h>
+#include <mca/platform/platform_cp_class.h>
+#include <mca/common/mca_sysfs.h>
+#include <mca/strategy/strategy_class.h>
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "sc96281"
@@ -232,7 +232,6 @@ write_fail:
 	sc96281_write_block(sc, (uint64_t)(&(member)), (uint8_t *)(p), \
 			    (uint8_t)sizeof(member))
 
-static int sc96281_rx_set_cmd(struct sc96281 *sc, uint32_t cmd);
 
 __maybe_unused int sc96281_get_chipid(struct sc96281 *sc, uint16_t *chip_id)
 {
@@ -261,7 +260,7 @@ static int sc96281_get_fwver(struct sc96281 *sc, uint32_t *fw_ver)
 static int sc96281_get_image_fwver(const unsigned char *firmware,
 				   const uint32_t len, uint32_t *image_ver)
 {
-	if (len < 0x200) {
+	if (!firmware || len != MCA_WLS_FW_SIZE) {
 		mca_log_err("Firmware image length is too short\n");
 		return -1;
 	}
@@ -356,7 +355,7 @@ int sc96281_check_i2c(struct sc96281 *sc)
 }
 
 //-------------------sc96281 RX interface-----------------------
-static int sc96281_rx_set_cmd(struct sc96281 *sc, uint32_t cmd)
+int sc96281_rx_set_cmd(struct sc96281 *sc, uint32_t cmd)
 {
 	int ret;
 
@@ -2320,6 +2319,7 @@ static int sc96281_get_fw_version_check(uint8_t *check_result, void *data)
 	struct sc96281 *chip = (struct sc96281 *)data;
 	uint32_t fw_check = 0, fw_ver = 0, image_ver = 0;
 
+	*check_result = 0;
 	ret = read_cust(chip, cust_rx.firmware_check, &fw_check);
 	ret |= sc96281_get_fwver(chip, &fw_ver);
 	if (ret) {
@@ -2333,6 +2333,8 @@ static int sc96281_get_fw_version_check(uint8_t *check_result, void *data)
 
 	ret = sc96281_get_image_fwver(chip->fw_data_ptr, chip->fw_data_size,
 				      &image_ver);
+	if (ret)
+		return ret;
 
 	if (fw_check == fw_ver && fw_ver >= image_ver)
 		*check_result = BOOT_CHECK_SUCCESS | RX_CHECK_SUCCESS |
@@ -2372,7 +2374,7 @@ static int sc96281_check_firmware_state(bool *update, void *data)
 		     chip->wls_fw_data->fw_boot_id, chip->wls_fw_data->fw_rx_id,
 		     chip->wls_fw_data->fw_tx_id, image_ver);
 
-	if (fw_ver == 0 || fw_ver == ~0UL || fw_ver < image_ver) {
+	if (fw_ver == 0 || fw_ver == U32_MAX || fw_ver < image_ver) {
 		mca_log_info("need update\n");
 		*update = true;
 	} else {
@@ -2390,76 +2392,43 @@ err:
 
 static int sc96281_download_fw(void *data)
 {
-	int ret = 0;
-	struct sc96281 *chip = (struct sc96281 *)data;
-	bool need_update = true;
+	struct sc96281 *chip = data;
+	bool update = false;
+	int ret;
 
-	//ret = sc96281_check_i2c(chip);
-	//if (ret)
-	//    return ret;
-
-	ret = sc96281_check_firmware_state(&need_update, chip);
-	if (ret)
-		return ret;
-
-	if (need_update) {
-		sc96281_rx_set_cmd(chip, AP_CMD_WAIT_FOR_UPDATE);
+	mutex_lock(&chip->upload.lock);
+	ret = sc96281_check_firmware_state(&update, chip);
+	if (!ret && update)
 		ret = mtp_program(chip, false);
-		if (ret)
-			mca_log_err("download firmware fail\n");
-		else
-			mca_log_info("download firmware success\n");
-	}
-
+	mutex_unlock(&chip->upload.lock);
 	return ret;
 }
 
 static int sc96281_set_fw_bin(const char *buf, int count, void *data)
 {
-	struct sc96281 *chip = (struct sc96281 *)data;
-	static uint16_t total_length;
-	static uint8_t serial_number;
-	static uint8_t fw_area;
+	struct sc96281 *chip = data;
+	int ret;
 
-	mca_log_info("buf:%s, count:%d\n", buf, count);
-	if (strncmp("length:", buf, 7) == 0) {
-		if (kstrtou16(buf + 7, 10, &total_length))
-			return -EINVAL;
-		chip->fw_bin_length = total_length;
-		serial_number = 0;
-		mca_log_info("total_length:%d, serial_number:%d\n",
-			     total_length, serial_number);
-	} else if (strncmp("area:", buf, 5) == 0) {
-		if (kstrtou8(buf + 5, 10, &fw_area))
-			return -EINVAL;
-		mca_log_info("area:%d\n", fw_area);
-	} else {
-		memcpy((chip->fw_bin + serial_number * count), buf, count);
-		serial_number++;
-		mca_log_info("serial_number:%d, count:%d\n", serial_number,
-			     count);
-	}
-	return count;
+	mutex_lock(&chip->upload.lock);
+	ret = mca_wls_stage_fw(&chip->upload, buf, count, false);
+	mutex_unlock(&chip->upload.lock);
+	return ret;
 }
 
 static int sc96281_download_fw_from_bin(void *data)
 {
-	int ret = 0;
-	struct sc96281 *chip = (struct sc96281 *)data;
+	struct sc96281 *chip = data;
+	int ret = -ENODATA;
 
-	ret = sc96281_check_i2c(chip);
-	if (ret)
-		return ret;
-
-	sc96281_rx_set_cmd(chip, AP_CMD_WAIT_FOR_UPDATE);
-	ret = mtp_program(chip, true);
-	if (ret)
-		mca_log_err("download firmware from bin fail\n");
-	else
-		mca_log_info("download firmware from bin success\n");
-
-	chip->fw_bin_length = 0;
-
+	mutex_lock(&chip->upload.lock);
+	if (mca_wls_upload_ready(&chip->upload)) {
+		ret = sc96281_check_i2c(chip);
+		if (!ret)
+			ret = mtp_program(chip, true);
+		if (!ret)
+			chip->upload.started = false;
+	}
+	mutex_unlock(&chip->upload.lock);
 	return ret;
 }
 
@@ -3208,30 +3177,22 @@ static int sc96281_parse_fod_params_default(struct device_node *node,
 
 static int sc96281_parse_fw_fod_data(struct sc96281 *chip)
 {
-	int ret = 0;
-	struct device_node *node =
-		of_find_node_by_name(NULL, "mca_sc96281_fod_data");
+	struct device_node *node;
+	int ret;
 
-	switch (chip->project_vendor) {
-	case WLS_CHIP_VENDOR_SC96281:
-		chip->fw_data_ptr = SC96281_FIRMWARE[chip->fw_version_index];
-		chip->fw_data_size =
-			sizeof(SC96281_FIRMWARE[chip->fw_version_index]);
-		break;
-	default:
-		chip->fw_data_ptr = SC96281_FIRMWARE[chip->fw_version_index];
-		chip->fw_data_size =
-			sizeof(SC96281_FIRMWARE[chip->fw_version_index]);
-		break;
-	}
+	if (chip->project_vendor != WLS_CHIP_VENDOR_SC96281)
+		return -EINVAL;
+	ret = mca_wls_select_fw(SC96281_FIRMWARE, ARRAY_SIZE(SC96281_FIRMWARE),
+				chip->fw_version_index, &chip->fw_data_ptr);
+	if (ret)
+		return ret;
+	chip->fw_data_size = chip->fw_data_ptr ? MCA_WLS_FW_SIZE : 0;
 
-	ret = sc96281_parse_fod_params(node, chip);
-	ret = sc96281_parse_fod_params_default(node, chip);
-
-	mca_log_info("cur fw_data is:[0]:%02x; [1]:%02x; [2]:%02x\n",
-		     chip->fw_data_ptr[0], chip->fw_data_ptr[1],
-		     chip->fw_data_ptr[2]);
-	return ret;
+	node = of_find_node_by_name(NULL, "mca_sc96281_fod_data");
+	sc96281_parse_fod_params(node, chip);
+	sc96281_parse_fod_params_default(node, chip);
+	of_node_put(node);
+	return 0;
 }
 
 static int sc96281_parse_dt(struct sc96281 *chip)
@@ -3244,19 +3205,24 @@ static int sc96281_parse_dt(struct sc96281 *chip)
 		return -EINVAL;
 	}
 
-	(void)mca_parse_dts_u32(node, "project_vendor", &chip->project_vendor,
-				0);
+	ret = mca_wls_fw_property(node, "project_vendor", WLS_CHIP_VENDOR_SC96281,
+				  &chip->project_vendor);
+	if (ret)
+		return ret;
 	(void)mca_parse_dts_u32(node, "support-hall", &chip->support_hall, 0);
 	(void)mca_parse_dts_u32(node, "rx_role", &chip->rx_role, 0);
-	(void)mca_parse_dts_u32(node, "fw_version_index",
-				&chip->fw_version_index, 0);
+	ret = mca_wls_fw_property(node, "fw_version_index", 0, &chip->fw_version_index);
+	if (ret)
+		return ret;
 
 	mca_log_err(
 		"project_vendor=%d, support_hall=%d, rx_role=%d, fw_version_index=%d",
 		chip->project_vendor, chip->support_hall, chip->rx_role,
 		chip->fw_version_index);
 
-	sc96281_parse_fw_fod_data(chip);
+	ret = sc96281_parse_fw_fod_data(chip);
+	if (ret)
+		return ret;
 
 	chip->sc96281_pinctrl = devm_pinctrl_get(chip->dev);
 	if (IS_ERR_OR_NULL(chip->sc96281_pinctrl)) {
@@ -3298,7 +3264,7 @@ static int sc96281_parse_dt(struct sc96281 *chip)
 		mca_log_err("fail_enable_gpio %d\n", chip->enable_gpio);
 		return -EINVAL;
 	}
-	ret = gpio_request(chip->enable_gpio, "rx-enable-gpio");
+	ret = devm_gpio_request(chip->dev, chip->enable_gpio, "rx-enable-gpio");
 	if (ret)
 		mca_log_err("request enable gpio [%d] fail\n",
 			    chip->enable_gpio);
@@ -3485,7 +3451,6 @@ static int sc96281_charger_probe(struct i2c_client *client,
 	chip->client = client;
 	chip->dev = &client->dev;
 
-	device_init_wakeup(&client->dev, TRUE);
 	i2c_set_clientdata(client, chip);
 
 	mutex_init(&chip->i2c_rw_lock);
@@ -3494,7 +3459,11 @@ static int sc96281_charger_probe(struct i2c_client *client,
 
 	//sc96281_create_device_node(&(client->dev));
 
-	sc96281_parse_dt(chip);
+	mutex_init(&chip->upload.lock);
+	ret = sc96281_parse_dt(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret, "invalid receiver configuration\n");
+	device_init_wakeup(&client->dev, TRUE);
 	sc96281_irq_init(chip);
 
 	INIT_DELAYED_WORK(&chip->interrupt_work, sc96281_interrupt_work);

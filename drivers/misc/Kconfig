@@ -607,6 +607,13 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/hwid/Kconfig"
 source "drivers/misc/wifi_gpio/Kconfig"
 
+config XIAOMI_PMIC_BOOTINFO
+	tristate "Xiaomi Qualcomm PMIC boot reasons"
+	depends on SYSFS
+	help
+	  Expose power-on and power-off reasons supplied by the bootloader
+	  through the bootinfo module parameters and /sys/bootinfo.
+
 config NTSYNC
 	tristate "NT synchronization primitives"
 	depends on MMU

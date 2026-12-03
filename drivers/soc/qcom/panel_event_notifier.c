@@ -20,7 +20,7 @@ struct panel_event_notifier_entry {
 static DEFINE_MUTEX(panel_event_notifier_entries_lock);
 DEFINE_STATIC_SRCU(panel_event_srcu);
 static struct panel_event_notifier_entry
-		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_CLIENT_MAX];
+		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL + 1];
 
 static bool panel_event_notifier_tag_valid(enum panel_event_notifier_tag tag)
 {
@@ -68,7 +68,8 @@ void *panel_event_notifier_register(enum panel_event_notifier_tag tag,
 	}
 
 	if (client_handle < 0 ||
-			client_handle >= PANEL_EVENT_NOTIFIER_CLIENT_MAX) {
+			(client_handle >= PANEL_EVENT_NOTIFIER_CLIENT_MAX &&
+			 client_handle != PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL)) {
 		pr_err("Invalid client handle used for registering\n");
 		return ERR_PTR(-EINVAL);
 	}
@@ -149,7 +150,7 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 	}
 
 	idx = srcu_read_lock(&panel_event_srcu);
-	for (i = 0; i < PANEL_EVENT_NOTIFIER_CLIENT_MAX; i++) {
+	for (i = 0; i < ARRAY_SIZE(panel_event_notifier_entries); i++) {
 		mutex_lock(&panel_event_notifier_entries_lock);
 		entry = &panel_event_notifier_entries[i];
 		if (notification->panel != entry->panel) {

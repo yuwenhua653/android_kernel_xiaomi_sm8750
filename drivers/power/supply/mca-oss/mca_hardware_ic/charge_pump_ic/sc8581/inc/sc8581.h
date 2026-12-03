@@ -25,6 +25,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
@@ -43,6 +44,7 @@
 #include <linux/math64.h>
 #include <linux/version.h>
 #include <linux/regmap.h>
+#include <mca/platform/platform_cp_class.h>
 
 #define SC8581_ROLE_MASTER 0
 #define SC8581_ROLE_SLAVE 1
@@ -80,9 +82,9 @@ enum cp_number {
 };
 
 enum cp_model {
-	SC8561,
-	SC8581,
-	SC8585,
+	SC8561 = MCA_CP_VENDOR_SC8561,
+	SC8581 = MCA_CP_VENDOR_SC8581,
+	SC8585 = MCA_CP_VENDOR_SC8585,
 };
 
 enum chg_mode {
@@ -135,7 +137,11 @@ struct sc8581_device {
 	int irq;
 	bool irq_wake_enabled;
 	int nlpm_gpio;
+	struct mutex io_lock;
+	struct mutex ovpgate_lock;
+	unsigned long ovpgate_blockers;
 	bool ovpgate_en;
+	bool ovpgate_verified;
 	bool i2c_is_working;
 };
 

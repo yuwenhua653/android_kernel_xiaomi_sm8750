@@ -13,6 +13,20 @@ config SCHED_WALT
 	used to guide task placement as well as task frequency requirements
 	for cpufreq governors.
 
+config MI_CAM_WALT
+	bool "Xiaomi camera cycle calibration"
+	depends on SCHED_WALT
+	help
+	  Allow the Xiaomi camera scheduler to calibrate the raw CPU cycle
+	  delta before WALT converts it into a task execution scale.
+
+config MI_SCHED_PENALTY
+	tristate "Annibale frame-aware sched_yield delay"
+	depends on SCHED_WALT && ANDROID_VENDOR_HOOKS && SYSCTL && SYSFS
+	help
+	  Allow the vendor frame policy to pace repeated yields for a selected
+	  process. The policy is disabled until userspace sets its controls.
+
 config SCHED_WALT_DEBUG
 	tristate "WALT debug module"
 	depends on SCHED_WALT

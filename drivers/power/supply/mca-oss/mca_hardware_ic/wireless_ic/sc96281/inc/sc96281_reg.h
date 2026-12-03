@@ -20,6 +20,8 @@
 #ifndef __SC96281_REG__
 #define __SC96281_REG__
 
+#include <mca/common/mca_wireless_fw.h>
+
 #define VOUT_SET_MAX_MV 19500
 #define VOUT_SET_MIN_MV 4000
 #define VOUT_SET_DEFAULT_MV 6000
@@ -765,10 +767,10 @@ struct sc96281 {
 	char *fw_upgrade_fail_info;
 
 	int work_mode;
-	int project_vendor;
+	u32 project_vendor;
 	int support_hall;
 	int rx_role;
-	int fw_version_index;
+	u32 fw_version_index;
 
 	struct sc96281_chg_proc_data proc_data;
 
@@ -780,8 +782,7 @@ struct sc96281 {
 	unsigned char *fw_data_ptr;
 	fw_params_t *wls_fw_data;
 	// fw_bin
-	int fw_bin_length;
-	unsigned char fw_bin[32768];
+	struct mca_wls_upload upload;
 	// fod & debug_fod
 	fod_params_t fod_params[FOD_PARA_MAX_GROUP];
 	fod_params_t fod_params_default;

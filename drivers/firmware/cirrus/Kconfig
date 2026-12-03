@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 config FW_CS_DSP
-	tristate
+	tristate "Cirrus Logic DSP firmware support" if REGMAP
 	default n
+	help
+	  Load DSP firmware and expose the control API used by Cirrus Logic
+	  codecs and amplifiers, including drivers built outside this tree.

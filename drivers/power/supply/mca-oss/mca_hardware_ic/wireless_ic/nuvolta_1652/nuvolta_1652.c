@@ -346,6 +346,10 @@ static int nuvolta_1652_get_fw_version(u8 *check_result, void *data)
 	u8 read_buf[FW_VERSION_BUF_LENGTH] = { 0 };
 	u8 fw_boot_check = 0, fw_rx_check = 0, fw_tx_check = 0;
 
+	*check_result = 0;
+	if (!chip->fw_data_ptr)
+		return -ENODATA;
+
 	ret = rx1652_write(chip, RX_CMD_ENABLE_CRC, REG_RX_INT_3);
 	if (ret < 0)
 		return ret;
@@ -654,9 +658,8 @@ static int nuvolta_1652_get_confirm_data(struct nuvolta_1652_chg *chip,
 	return ret;
 }
 
-static int nuvolta_1652_erase_fw_data(void *data)
+static int nuvolta_1652_erase_image(struct nuvolta_1652_chg *chip)
 {
-	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
 	int ret = 0;
 	u8 confirm_data = 0;
 	u8 read_data = 0, wrfail = 0, busy = 0;
@@ -665,10 +668,12 @@ static int nuvolta_1652_erase_fw_data(void *data)
 	bool first_word = true;
 
 	mca_log_info("erase firmware\n");
-	ret |= nuvolta_1652_get_confirm_data(chip, &confirm_data);
-	ret |= nuvolta_1652_set_confirm_data(chip, 0x00);
+	ret = nuvolta_1652_get_confirm_data(chip, &confirm_data);
 	if (ret < 0)
-		return -1;
+		return ret;
+	ret = nuvolta_1652_set_confirm_data(chip, 0);
+	if (ret < 0)
+		return ret;
 
 	ret = nuvolta_1652_enter_dtm_mode(chip);
 	if (ret < 0) {
@@ -925,76 +930,70 @@ exit:
 	return -1;
 }
 
+static int nuvolta_1652_erase_fw_data(void *data)
+{
+	struct nuvolta_1652_chg *chip = data;
+	int ret = -ENODATA;
+
+	mutex_lock(&chip->upload.lock);
+	if (chip->fw_data_ptr)
+		ret = nuvolta_1652_erase_image(chip);
+	mutex_unlock(&chip->upload.lock);
+	return ret;
+}
+
+static int nuvolta_1652_program_image(struct nuvolta_1652_chg *chip, u8 *image)
+{
+	u8 confirm_data;
+	int ret;
+
+	if (!image)
+		return -ENODATA;
+	ret = nuvolta_1652_get_confirm_data(chip, &confirm_data);
+	if (ret < 0)
+		return ret;
+	ret = nuvolta_1652_set_confirm_data(chip, 0);
+	if (ret < 0)
+		return ret;
+	return nuvolta_1652_download_fw_data(chip, image, MCA_WLS_FW_SIZE);
+}
+
 static int nuvolta_1652_download_fw_from_bin(void *data)
 {
-	int ret = 0;
-	int i = 0;
-	u8 confirm_data = 0;
-	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
+	struct nuvolta_1652_chg *chip = data;
+	int ret = -ENODATA;
 
-	mca_log_info("enter download firmware\n");
-	for (i = 0; i < chip->fw_bin_length; ++i)
-		chip->fw_bin[i] = ~(chip->fw_bin[i]);
-
-	mca_log_info("download firmware from bin\n");
-	ret |= nuvolta_1652_get_confirm_data(chip, &confirm_data);
-	ret |= nuvolta_1652_set_confirm_data(chip, 0x00);
-	if (ret < 0)
-		return -1;
-
-	ret = nuvolta_1652_download_fw_data(chip, chip->fw_bin,
-					    chip->fw_bin_length);
-	chip->fw_bin_length = 0;
+	mutex_lock(&chip->upload.lock);
+	/* Post-write CRC/version verification needs this variant's reference image. */
+	if (chip->fw_data_ptr && mca_wls_upload_ready(&chip->upload)) {
+		ret = nuvolta_1652_program_image(chip, chip->upload.data);
+		if (!ret)
+			chip->upload.started = false;
+	}
+	mutex_unlock(&chip->upload.lock);
 	return ret;
 }
 
 static int nuvolta_1652_download_fw(void *data)
 {
-	int ret = 0;
-	u8 confirm_data = 0;
-	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
+	struct nuvolta_1652_chg *chip = data;
+	int ret;
 
-	mca_log_info("download firmware normal\n");
-
-	ret |= nuvolta_1652_get_confirm_data(chip, &confirm_data);
-	ret |= nuvolta_1652_set_confirm_data(chip, 0x00);
-	if (ret < 0)
-		return -1;
-
-	ret = nuvolta_1652_download_fw_data(chip, chip->fw_data_ptr,
-					    chip->fw_data_size);
-
+	mutex_lock(&chip->upload.lock);
+	ret = nuvolta_1652_program_image(chip, chip->fw_data_ptr);
+	mutex_unlock(&chip->upload.lock);
 	return ret;
 }
 
-//#ifdef CONFIG_SYSFS
 static int nuvolta_1652_set_fw_bin(const char *buf, int count, void *data)
 {
-	static u16 total_length;
-	static u8 serial_number;
-	static u8 fw_area;
+	struct nuvolta_1652_chg *chip = data;
+	int ret;
 
-	struct nuvolta_1652_chg *chip = (struct nuvolta_1652_chg *)data;
-
-	mca_log_info("buf:%s, count:%d\n", buf, count);
-	if (strncmp("length:", buf, 7) == 0) {
-		if (kstrtou16(buf + 7, 10, &total_length))
-			return -EINVAL;
-		chip->fw_bin_length = total_length;
-		serial_number = 0;
-		mca_log_info("total_length:%d, serial_number:%d\n",
-			     total_length, serial_number);
-	} else if (strncmp("area:", buf, 5) == 0) {
-		if (kstrtou8(buf + 5, 10, &fw_area))
-			return -EINVAL;
-		mca_log_info("area:%d\n", fw_area);
-	} else {
-		memcpy((chip->fw_bin + serial_number * count), buf, count);
-		serial_number++;
-		mca_log_info("serial_number:%d, count:%d\n", serial_number,
-			     count);
-	}
-	return count;
+	mutex_lock(&chip->upload.lock);
+	ret = mca_wls_stage_fw(&chip->upload, buf, count, true);
+	mutex_unlock(&chip->upload.lock);
+	return ret;
 }
 
 static void nuvolta_1652_clear_int(struct nuvolta_1652_chg *chip,
@@ -2324,6 +2323,10 @@ static int nuvolta_1652_check_firmware_state(bool *update, void *data)
 	bool status = true;
 	u8 read_buf[128];
 
+	*update = false;
+	if (!chip->fw_data_ptr)
+		return -ENODATA;
+
 	if (!chip->proc_data.power_good_flag)
 		return -1;
 
@@ -3119,41 +3122,38 @@ static int nuvolta_1652_parse_fod_params_bpp_plus(struct device_node *node,
 
 static int nuvolta_1652_parse_fw_fod_data(struct nuvolta_1652_chg *chip)
 {
-	int ret = 0;
-	struct device_node *node =
-		of_find_node_by_name(NULL, "mca_nu1652_fod_data");
+	struct device_node *node;
+	int ret;
 
 	switch (chip->project_vendor) {
 	case WLS_CHIP_VENDOR_FUDA1651:
-		chip->fw_data_ptr = fw_data_1652[chip->fw_version_index];
-		chip->fw_data_size =
-			sizeof(fw_data_1652[chip->fw_version_index]);
-		break;
-	case WLS_CHIP_VENDOR_FUDA1665:
-		chip->fw_data_ptr = fw_data_1665[chip->fw_version_index];
-		chip->fw_data_size =
-			sizeof(fw_data_1665[chip->fw_version_index]);
+		ret = mca_wls_select_fw(fw_data_1652, ARRAY_SIZE(fw_data_1652),
+					chip->fw_version_index, &chip->fw_data_ptr);
 		break;
 	case WLS_CHIP_VENDOR_FUDA1661:
-		chip->fw_data_ptr = fw_data_1661[chip->fw_version_index];
-		chip->fw_data_size =
-			sizeof(fw_data_1661[chip->fw_version_index]);
+		ret = mca_wls_select_fw(fw_data_1661, ARRAY_SIZE(fw_data_1661),
+					chip->fw_version_index, &chip->fw_data_ptr);
+		break;
+	case WLS_CHIP_VENDOR_FUDA1665:
+		ret = mca_wls_select_fw(fw_data_1665, ARRAY_SIZE(fw_data_1665),
+					chip->fw_version_index, &chip->fw_data_ptr);
 		break;
 	default:
-		chip->fw_data_ptr = fw_data_1652[chip->fw_version_index];
-		chip->fw_data_size =
-			sizeof(fw_data_1652[chip->fw_version_index]);
-		break;
+		return -EINVAL;
 	}
+	/* Some upstream variants have no built-in image. RX still works. */
+	if (ret == -ENODATA)
+		ret = 0;
+	if (ret)
+		return ret;
+	chip->fw_data_size = chip->fw_data_ptr ? MCA_WLS_FW_SIZE : 0;
 
-	ret = nuvolta_1652_parse_fod_params(node, chip);
-	ret = nuvolta_1652_parse_fod_params_default(node, chip);
-	ret = nuvolta_1652_parse_fod_params_bpp_plus(node, chip);
-
-	mca_log_info("cur fw_data is:[0]:%02x; [1]:%02x; [2]:%02x\n",
-		     chip->fw_data_ptr[0], chip->fw_data_ptr[1],
-		     chip->fw_data_ptr[2]);
-	return ret;
+	node = of_find_node_by_name(NULL, "mca_nu1652_fod_data");
+	nuvolta_1652_parse_fod_params(node, chip);
+	nuvolta_1652_parse_fod_params_default(node, chip);
+	nuvolta_1652_parse_fod_params_bpp_plus(node, chip);
+	of_node_put(node);
+	return 0;
 }
 
 static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
@@ -3166,19 +3166,24 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 		return -EINVAL;
 	}
 
-	(void)mca_parse_dts_u32(node, "project_vendor", &chip->project_vendor,
-				0);
+	ret = mca_wls_fw_property(node, "project_vendor", WLS_CHIP_VENDOR_FUDA1651,
+				  &chip->project_vendor);
+	if (ret)
+		return ret;
 	(void)mca_parse_dts_u32(node, "support-hall", &chip->support_hall, 0);
 	(void)mca_parse_dts_u32(node, "rx_role", &chip->rx_role, 0);
-	(void)mca_parse_dts_u32(node, "fw_version_index",
-				&chip->fw_version_index, 0);
+	ret = mca_wls_fw_property(node, "fw_version_index", 0, &chip->fw_version_index);
+	if (ret)
+		return ret;
 
 	mca_log_err(
 		"project_vendor = %d, support-hall = %d, fw_version_index = %d",
 		chip->project_vendor, chip->support_hall,
 		chip->fw_version_index);
 
-	nuvolta_1652_parse_fw_fod_data(chip);
+	ret = nuvolta_1652_parse_fw_fod_data(chip);
+	if (ret)
+		return ret;
 
 	chip->nu1652_pinctrl = devm_pinctrl_get(chip->dev);
 	if (IS_ERR_OR_NULL(chip->nu1652_pinctrl)) {
@@ -3220,7 +3225,7 @@ static int nuvolta_1652_parse_dt(struct nuvolta_1652_chg *chip)
 		mca_log_err("fail_enable_gpio %d\n", chip->enable_gpio);
 		return -EINVAL;
 	}
-	ret = gpio_request(chip->enable_gpio, "rx-enable-gpio");
+	ret = devm_gpio_request(chip->dev, chip->enable_gpio, "rx-enable-gpio");
 	if (ret)
 		mca_log_err("request enable gpio [%d] fail\n",
 			    chip->enable_gpio);
@@ -3355,14 +3360,17 @@ static int nuvolta_1652_probe(struct i2c_client *client,
 	chip->client = client;
 	chip->dev = &client->dev;
 
-	device_init_wakeup(&client->dev, TRUE);
 	i2c_set_clientdata(client, chip);
 
 	mutex_init(&chip->i2c_lock);
 	mutex_init(&chip->wireless_chg_int_lock);
 	mutex_init(&chip->data_transfer_lock);
 
-	nuvolta_1652_parse_dt(chip);
+	mutex_init(&chip->upload.lock);
+	ret = nuvolta_1652_parse_dt(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret, "invalid receiver configuration\n");
+	device_init_wakeup(&client->dev, TRUE);
 	nuvolta_rx1652_gpio_init(chip);
 
 	INIT_DELAYED_WORK(&chip->interrupt_work, nuvolta_1652_interrupt_work);

@@ -340,7 +340,7 @@ static int bq_mode_data[] = {
 	[BQ28Z610] = BQ_ROLE_MASTER,
 };
 
-static const unsigned char *device2str[] = {
+static const unsigned char *device2str[] __maybe_unused = {
 	"bq27z561_master",
 	"bq27z561_slave",
 	"bq27z561",
@@ -359,7 +359,7 @@ struct step_config {
 	int curr_lim;
 };
 
-static struct step_config cc_cv_step_config[STEP_TABLE_MAX] = {
+static struct step_config cc_cv_step_config[STEP_TABLE_MAX] __maybe_unused = {
 	{4200-3, 8820},
 	{4300-3, 7350},
 	{4400-3, 5880},

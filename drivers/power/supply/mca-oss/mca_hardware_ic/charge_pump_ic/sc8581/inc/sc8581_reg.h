@@ -662,6 +662,7 @@
 #define SC8581_BUS_OCP_ALM_LSB 125
 /* Register 6Eh */
 #define SC8581_REG_6E 0x6E
+#define SY6541_DEVICE_ID 0x46
 #define SC8561_DEVICE_ID 0x61
 #define SC8581_DEVICE_ID 0x81
 #define SC8585_DEVICE_ID 0x85

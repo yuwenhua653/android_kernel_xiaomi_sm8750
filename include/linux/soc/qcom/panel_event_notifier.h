@@ -28,6 +28,9 @@ enum panel_event_notifier_client {
 	PANEL_EVENT_NOTIFIER_CLIENT_MAX
 };
 
+/* OS4 thermal registers slot 6. Keep the existing public enum ABI intact. */
+#define PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL ((enum panel_event_notifier_client)6)
+
 enum panel_event_notification_type {
 	DRM_PANEL_EVENT_NONE,
 	DRM_PANEL_EVENT_BLANK,

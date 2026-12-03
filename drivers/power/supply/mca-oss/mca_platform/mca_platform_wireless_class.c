@@ -1302,9 +1302,7 @@ static ssize_t wireless_sysfs_store(struct device *dev,
 	case RX_SYSFS_FW_VERSION:
 		break;
 	case RX_SYSFS_FW_BIN:
-		platform_class_wireless_set_fw_bin(*wireless_index, buf,
-						   (int)count);
-		break;
+		return platform_class_wireless_set_fw_bin(*wireless_index, buf, count);
 	case RX_SYSFS_SLEEP_RX:
 		if (kstrtoint(buf, 10, &val.intval))
 			return -EINVAL;

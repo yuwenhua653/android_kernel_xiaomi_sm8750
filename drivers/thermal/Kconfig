@@ -17,6 +17,14 @@ menuconfig THERMAL
 
 if THERMAL
 
+config MI_THERMAL_INTERFACE
+	tristate "Xiaomi Annibale thermal HAL interface"
+	depends on CPU_FREQ && OF && DRM_PANEL && QCOM_PANEL_EVENT_NOTIFIER
+	depends on POWER_SUPPLY && XM_POWER_SUPPLY
+	help
+	  Provide the thermal_message and power_save class devices used by the
+	  Annibale thermal service, including CPU QoS and charger notifications.
+
 config THERMAL_NETLINK
 	bool "Thermal netlink management"
 	depends on NET

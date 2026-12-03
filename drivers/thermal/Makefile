@@ -15,6 +15,9 @@ thermal_sys-$(CONFIG_THERMAL_HWMON)		+= thermal_hwmon.o
 thermal_sys-$(CONFIG_THERMAL_OF)		+= thermal_of.o
 thermal_sys-$(CONFIG_THERMAL_ACPI)		+= thermal_acpi.o
 
+obj-$(CONFIG_MI_THERMAL_INTERFACE) += mi_thermal_interface.o
+CFLAGS_mi_thermal_interface.o += -I$(srctree)/drivers/power/supply/mca-oss/include
+
 # governors
 CFLAGS_gov_power_allocator.o			:= -I$(src)
 thermal_sys-$(CONFIG_THERMAL_GOV_FAIR_SHARE)	+= gov_fair_share.o

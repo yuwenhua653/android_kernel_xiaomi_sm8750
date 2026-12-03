@@ -4476,7 +4476,8 @@ u8 code_version_crc16[16] = {
 
 u8 GetCRC8(u8 *buf, int len)
 {
-	int crc = 0, i;
+	u8 crc = 0;
+	int i;
 
 	while (len--) {
 		crc ^= *buf++;
@@ -4520,8 +4521,8 @@ static int nfg1000_status_ok(struct bq_fg_chip *bq)
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = i2c_transfer(bq->client->adapter, msg, 2);
 	mutex_unlock(&bq->i2c_rw_lock);
-	if (ret < 0)
-		return ret;
+	if (ret != ARRAY_SIZE(msg))
+		return ret < 0 ? ret : -EIO;
 
 	return (rbuf[0] == 0x01 && rbuf[1] == 0x55 && rbuf[2] == 0x48) ? 0 :
 									-EIO;
@@ -4606,7 +4607,7 @@ static int nfg1000_read_flash_step(struct bq_fg_chip *bq, u32 addr, u8 *buf,
 		ret = i2c_transfer(bq->client->adapter, msg, 2);
 		mutex_unlock(&bq->i2c_rw_lock);
 		usleep_range(2000, 2100);
-		if (ret >= 0)
+		if (ret == ARRAY_SIZE(msg))
 			return 0;
 		usleep_range(10000, 10100);
 	}
@@ -4623,8 +4624,9 @@ static int nfg1000_update_flash_step(struct bq_fg_chip *bq, u32 addr,
 	u8 verify[NFG1000_SECTION_SIZE];
 	int ret, off;
 
-	if (nfg1000_erase_flash_step(bq, addr, 1) < 0)
-		mca_log_err("update: erase 0x%x fail\n", addr);
+	ret = nfg1000_erase_flash_step(bq, addr, 1);
+	if (ret < 0)
+		return ret;
 
 	for (off = 0; off < NFG1000_SECTION_SIZE; off += NFG1000_PAGE_SIZE) {
 		u32 paddr = addr + off;
@@ -4640,7 +4642,7 @@ static int nfg1000_update_flash_step(struct bq_fg_chip *bq, u32 addr,
 		ret = nfg1000_write(bq, frame[1], &frame[2], 6);
 		usleep_range(2000, 2100);
 		if (ret < 0)
-			mca_log_err("update: setup 0x%x fail\n", paddr);
+			return ret;
 
 		page[0] = 0xaa;
 		page[1] = paddr & 0xff;
@@ -4648,7 +4650,7 @@ static int nfg1000_update_flash_step(struct bq_fg_chip *bq, u32 addr,
 		ret = nfg1000_write(bq, page[0], &page[1], 1 + NFG1000_PAGE_SIZE);
 		usleep_range(10000, 10100);
 		if (ret < 0)
-			mca_log_err("update: write 0x%x fail\n", paddr);
+			return ret;
 	}
 
 	if (nfg1000_read_flash_step(bq, addr, verify, NFG1000_SECTION_SIZE) < 0)
@@ -4732,7 +4734,7 @@ static int nfg1000_ota_program_step6_CheckCrc(struct bq_fg_chip *bq)
 	u8 frame[14] = { 0 };
 	int ret, retry;
 
-	if (bq->nfg1000_ver > 7)
+	if (bq->nfg1000_ver < 0 || bq->nfg1000_ver > 7)
 		return -1;
 
 	frame[0] = 0xaa;
@@ -4886,8 +4888,8 @@ static int nfg1000_mcu_auth_ok(struct bq_fg_chip *bq)
 	mutex_lock(&bq->i2c_rw_lock);
 	ret = i2c_transfer(bq->client->adapter, msg, 2);
 	mutex_unlock(&bq->i2c_rw_lock);
-	if (ret < 0)
-		return ret;
+	if (ret != ARRAY_SIZE(msg))
+		return ret < 0 ? ret : -EIO;
 
 	return (rbuf[0] == 0x04 && rbuf[1] == 0x11 && rbuf[2] == 0x83 &&
 		rbuf[3] == 0x00 && rbuf[4] == 0x00 && rbuf[5] == 'R') ? 0 :
@@ -4970,22 +4972,34 @@ static int nfg1000_ota_program_step4_gauge_version(struct bq_fg_chip *bq)
 static int nfg1000_update_APP(struct bq_fg_chip *bq)
 {
 	u8 cmd[4];
+	int ret;
 
 	cmd[0] = 0x00; cmd[1] = 0x0f;
-	nfg1000_write(bq, 0x00, cmd, 2);
+	ret = nfg1000_write(bq, 0x00, cmd, 2);
+	if (ret < 0)
+		return ret;
 	cmd[0] = 0x34; cmd[1] = 0x12;
-	nfg1000_write(bq, 0x00, cmd, 2);
+	ret = nfg1000_write(bq, 0x00, cmd, 2);
+	if (ret < 0)
+		return ret;
 	cmd[0] = 0x34; cmd[1] = 0x12;
-	nfg1000_write(bq, 0x00, cmd, 2);
+	ret = nfg1000_write(bq, 0x00, cmd, 2);
+	if (ret < 0)
+		return ret;
 	usleep_range(2000, 2100);
 
 	cmd[0] = 0x36; cmd[1] = 0x00; cmd[2] = 0x00;
-	nfg1000_write(bq, 0x36, cmd, 3);
+	ret = nfg1000_write(bq, 0x36, cmd, 3);
+	if (ret < 0)
+		return ret;
 	usleep_range(2000, 2100);
-	nfg1000_write(bq, 0x36, cmd, 3);
+	ret = nfg1000_write(bq, 0x36, cmd, 3);
+	if (ret < 0)
+		return ret;
 	usleep_range(2000, 2100);
-	if (nfg1000_status_ok(bq) < 0)
-		mca_log_err("update_APP: enter boot fail\n");
+	ret = nfg1000_status_ok(bq);
+	if (ret < 0)
+		return ret;
 
 	if (nfg1000_ota_program_step2_ShaAuth(bq) < 0)
 		return -1;
@@ -5014,11 +5028,13 @@ static int nfg1000_ota_update_check(struct bq_fg_chip *bq)
 	u8 cmd[4];
 	int ret = 0, i;
 
-	if (nfg1000_update_judge(bq))
+	if (!bq->support_nvt1000_ota || nfg1000_update_judge(bq))
 		return 0;
 
 	cmd[0] = 0x00; cmd[1] = 0x0f;
-	nfg1000_write(bq, 0x00, cmd, 2);
+	ret = nfg1000_write(bq, 0x00, cmd, 2);
+	if (ret < 0)
+		return ret;
 	usleep_range(2000, 2100);
 
 	for (i = 0; i < 3; i++) {
@@ -5058,9 +5074,11 @@ static void nfg1000_boot_app_judge(struct bq_fg_chip *bq)
 
 	for (i = 0; i < 3; i++) {
 		mutex_lock(&bq->i2c_rw_lock);
-		__fg_write_block(bq->client, bq->regs[BQ_FG_REG_ALT_MAC],
-				 alt_mac_data, 2);
+		ret = __fg_write_block(bq->client, bq->regs[BQ_FG_REG_ALT_MAC],
+				       alt_mac_data, sizeof(alt_mac_data));
 		mutex_unlock(&bq->i2c_rw_lock);
+		if (ret < 0)
+			continue;
 		usleep_range(1000, 1100);
 		mutex_lock(&bq->i2c_rw_lock);
 		ret = __fg_read_byte(bq->client, 0x3f, &boot_cmd);
@@ -5070,6 +5088,9 @@ static void nfg1000_boot_app_judge(struct bq_fg_chip *bq)
 		mca_log_err("could not read boot_cmd = %d\n", 0x3f);
 		msleep(100);
 	}
+
+	if (ret < 0)
+		return;
 
 	if (volt == 0 && boot_cmd == 1) {
 		for (i = 0; i < 3; i++) {

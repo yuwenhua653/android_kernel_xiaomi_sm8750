@@ -59,6 +59,7 @@
 #define MCA_DTPT_MOLECULE_SCALE 8
 #define MCA_DTPT_DENOM_SCALE 10
 #define MCA_PPS_MAXFCC_PEAK_TIME_S 120
+#define SY6541_ADC_SETTLE_MS 20
 
 static void
 strategy_quickchg_map_ibus_to_fsw(struct mca_quick_charge_info *info,
@@ -1471,6 +1472,26 @@ static int mca_quick_charge_tune_vbus(struct mca_quick_charge_info *info,
 	return ret;
 }
 
+static int mca_quick_charge_prepare_cp(struct mca_quick_charge_info *info)
+{
+	int ret;
+
+	ret = platform_class_cp_enable_adc(info->proc_data.cur_work_cp, true);
+	if (ret)
+		return ret;
+	ret = platform_class_cp_set_mode(CP_ROLE_MASTER, info->proc_data.cur_cp_mode);
+	if (ret)
+		return ret;
+	if (info->cp_type == MCA_CP_TYPE_PARALLEL) {
+		ret = platform_class_cp_set_mode(CP_ROLE_SLAVE, info->proc_data.cur_cp_mode);
+		if (ret)
+			return ret;
+	}
+	if (info->cp_chip_vendor == MCA_CP_VENDOR_SY6541)
+		return mca_quick_charge_msleep(SY6541_ADC_SETTLE_MS, info);
+	return 0;
+}
+
 static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 {
 	int ret, i;
@@ -1479,21 +1500,9 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 	int vbus_stat = 0;
 	int cur_adapt_volt;
 
-	ret = platform_class_cp_enable_adc(info->proc_data.cur_work_cp, true);
-	if (info->cp_type == MCA_CP_TYPE_PARALLEL) {
-		(void)platform_class_cp_set_mode(CP_ROLE_MASTER,
-						 info->proc_data.cur_cp_mode);
-		(void)platform_class_cp_set_mode(CP_ROLE_SLAVE,
-						 info->proc_data.cur_cp_mode);
-	} else {
-		ret |= platform_class_cp_set_mode(CP_ROLE_MASTER,
-						  info->proc_data.cur_cp_mode);
-	}
-
-	if (ret) {
-		mca_log_err("set cp_mode or adc failed\n");
+	ret = mca_quick_charge_prepare_cp(info);
+	if (ret)
 		return ret;
-	}
 
 	/*step 1. tune vbus = ratio * vbatt + delta_volt*/
 	ret = platform_class_cp_get_battery_voltage(info->proc_data.cur_work_cp,

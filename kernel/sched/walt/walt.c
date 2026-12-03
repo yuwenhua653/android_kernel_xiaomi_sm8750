@@ -17,6 +17,9 @@
 #include <linux/of_platform.h>
 #include <linux/delay.h>
 #include <linux/time64.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/sched/mi_cam.h>
 
 #include <trace/hooks/sched.h>
 #include <trace/hooks/cpufreq.h>
@@ -2475,6 +2478,48 @@ static inline unsigned int cpu_cur_freq(int cpu)
 	return wrq->cluster->cur_freq;
 }
 
+#ifdef CONFIG_MI_CAM_WALT
+static DEFINE_MUTEX(micam_cycle_lock);
+static micam_cpu_cycles_calibration_f __rcu micam_cycle_hook;
+
+static void micam_set_cycle_hook(micam_cpu_cycles_calibration_f f)
+{
+	micam_cpu_cycles_calibration_f old;
+
+	mutex_lock(&micam_cycle_lock);
+	old = rcu_replace_pointer(micam_cycle_hook, f,
+				  lockdep_is_held(&micam_cycle_lock));
+	if (old && old != f)
+		synchronize_rcu();
+	mutex_unlock(&micam_cycle_lock);
+}
+
+void register_micam_cpu_cycles_calibration_hook(micam_cpu_cycles_calibration_f f)
+{
+	if (f)
+		micam_set_cycle_hook(f);
+}
+EXPORT_SYMBOL_GPL(register_micam_cpu_cycles_calibration_hook);
+
+void unregister_micam_cpu_cycles_calibration_hook(void)
+{
+	micam_set_cycle_hook(NULL);
+}
+EXPORT_SYMBOL_GPL(unregister_micam_cpu_cycles_calibration_hook);
+
+static u64 micam_calibrate_cycles(u64 wallclock, int cpu, u64 cycles_delta)
+{
+	micam_cpu_cycles_calibration_f f;
+
+	rcu_read_lock();
+	f = rcu_dereference(micam_cycle_hook);
+	if (f)
+		cycles_delta = f(wallclock, cpu, cycles_delta);
+	rcu_read_unlock();
+	return cycles_delta;
+}
+#endif
+
 static void
 update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 			  u64 wallclock, u64 irqtime)
@@ -2510,6 +2555,9 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
 				wts->cpu_cycles);
 		else
 			cycles_delta = cur_cycles - wts->cpu_cycles;
+#ifdef CONFIG_MI_CAM_WALT
+		cycles_delta = micam_calibrate_cycles(wallclock, cpu, cycles_delta);
+#endif
 		cycles_delta = cycles_delta * NSEC_PER_MSEC;
 
 		if (event == IRQ_UPDATE && walt_is_idle_task(p))

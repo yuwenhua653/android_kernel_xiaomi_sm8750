@@ -20,6 +20,8 @@
 #ifndef __NUVOLTA_1652_HEADER__
 #define __NUVOLTA_1652_HEADER__
 
+#include <mca/common/mca_wireless_fw.h>
+
 #include <linux/wait.h>
 #include <linux/notifier.h>
 #include <linux/reboot.h>
@@ -478,13 +480,12 @@ struct nuvolta_1652_chg {
 	struct pinctrl_state *pinctrl_stat;
 	struct pinctrl_state *pinctrl_stat_hall;
 	//fw_bin
-	unsigned char fw_bin[32768];
-	int fw_bin_length;
+	struct mca_wls_upload upload;
 
-	int project_vendor;
+	u32 project_vendor;
 	int support_hall;
 	int rx_role;
-	int fw_version_index;
+	u32 fw_version_index;
 
 	//fw & fod
 	int fw_data_size;

@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 typedef uint8_t u8;
-struct i2c_client { u8 regs[256]; };
+struct sc8581_device;
+struct i2c_client { u8 regs[256]; struct sc8581_device *cp; };
+#define i2c_get_clientdata(client) ((client)->cp)
 struct sc7601_device { struct i2c_client *client; int bat_ovp, limit_chg_curr, pre_chg_curr, vfc_chg_volt; };
 struct sc8581_device {
 	struct i2c_client *client;
 	int operation_mode, work_mode, chip_vendor;
 	struct { int min, step; } fsw_cfg;
+	test_lock io_lock;
 };
 #define mca_log_info(...) ((void)0)
 #define mca_log_err(...) ((void)0)
@@ -47,11 +50,12 @@ static int sc8581_init_protection(struct sc8581_device *cp, int mode) {
 }
 /* PRODUCTION */
 int main(void) {
-	struct i2c_client client = {{0}};
-	struct sc8581_device cp = { &client, -1, -1, SC8581, { SC8581_FSW_MIN, SC8581_FSW_STEP } };
+	struct i2c_client client = { 0 };
+	struct sc8581_device cp = { &client, -1, -1, SC8581, { SC8581_FSW_MIN, SC8581_FSW_STEP }, TEST_LOCK_INIT };
 	struct sc7601_device sc = { &client, 5500, 7000, 100, 3100 };
 	int i, steps, reading;
 
+	client.cp = &cp;
 	fail_at = 1;
 	assert(cp_update_bits(&client, 1, 0xf0, 0x50) == -EIO && !writes && transfers == 1);
 	transfers = 0; fail_at = 2;

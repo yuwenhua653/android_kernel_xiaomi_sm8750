@@ -251,8 +251,10 @@ static int mca_wireless_rev_download_firmware(void)
 	if (!info)
 		return -1;
 
-	platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
-						     &check_result);
+	ret = platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
+						   &check_result);
+	if (ret < 0)
+		return ret;
 	if ((check_result ==
 	     (BOOT_CHECK_SUCCESS | RX_CHECK_SUCCESS | TX_CHECK_SUCCESS)) &&
 	    !info->proc_data.force_download) {
@@ -279,7 +281,7 @@ static int mca_wireless_rev_download_firmware(void)
 static int mca_wireless_rev_onekey_download_firmware(void)
 {
 	int ret = 0;
-	int len;
+	int len, cleanup_ret;
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data = { 0 };
 	u8 check_result = 0;
@@ -290,7 +292,7 @@ static int mca_wireless_rev_onekey_download_firmware(void)
 
 	ret = mca_wireless_rev_charge_config(true);
 	if (ret < 0)
-		goto onekey_download_exit;
+		goto update_error;
 
 	mca_log_err("enter onekey download firmware");
 	if (!info->proc_data.only_check) {
@@ -303,55 +305,56 @@ static int mca_wireless_rev_onekey_download_firmware(void)
 		else
 			ret = mca_wireless_rev_download_firmware();
 
-		if (ret < 0) {
-			info->proc_data.firmware_update_state =
-				FIRMWARE_UPDATE_ERROR;
-			len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-				       "POWER_SUPPLY_WLS_FW_STATE=%d",
-				       FIRMWARE_UPDATE_ERROR);
-			event_data.event = event;
-			event_data.event_len = len;
-			mca_event_report_uevent(&event_data);
-			mca_log_err("wireless_download_firmware fail!!!");
-			goto onekey_download_exit;
-		}
+		if (ret < 0)
+			goto update_error;
 		msleep(100);
 	}
 
 	if (!info->proc_data.only_check) {
 		ret = mca_wireless_rev_charge_config(false);
+		if (ret < 0)
+			goto update_error;
 		msleep(1000);
 		ret = mca_wireless_rev_charge_config(true);
+		if (ret < 0)
+			goto update_error;
 	}
 
-	platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
-						     &check_result);
-	if (check_result ==
-	    (BOOT_CHECK_SUCCESS | RX_CHECK_SUCCESS | TX_CHECK_SUCCESS)) {
-		ret = platform_class_wireless_set_confirm_data(
-			WIRELESS_ROLE_MASTER, 0x66);
-		mca_log_err("wireless_download_firmware success");
-		info->proc_data.firmware_update_state = FIRMWARE_UPDATE_FINISH;
-		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-			       "POWER_SUPPLY_WLS_FW_STATE=%d",
-			       FIRMWARE_UPDATE_FINISH);
-		event_data.event = event;
-		event_data.event_len = len;
-		mca_event_report_uevent(&event_data);
-	} else {
-		info->proc_data.firmware_update_state = FIRMWARE_UPDATE_ERROR;
-		len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
-			       "POWER_SUPPLY_WLS_FW_STATE=%d",
-			       FIRMWARE_UPDATE_ERROR);
-		event_data.event = event;
-		event_data.event_len = len;
-		mca_event_report_uevent(&event_data);
-		mca_log_err("wireless_check_firmware fail!!!");
+	ret = platform_class_wireless_get_fw_version_check(WIRELESS_ROLE_MASTER,
+						   &check_result);
+	if (ret < 0)
+		goto update_error;
+	if (check_result != (BOOT_CHECK_SUCCESS | RX_CHECK_SUCCESS | TX_CHECK_SUCCESS)) {
+		ret = -EIO;
+		goto update_error;
 	}
+	/* SC96281 verifies inside its programmer and has no confirm command. */
+	ret = platform_class_wireless_set_confirm_data(WIRELESS_ROLE_MASTER, 0x66);
+	if (ret < 0 && ret != -EOPNOTSUPP)
+		goto update_error;
+	ret = 0;
+	info->proc_data.firmware_update_state = FIRMWARE_UPDATE_FINISH;
+	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+		       "POWER_SUPPLY_WLS_FW_STATE=%d",
+		       FIRMWARE_UPDATE_FINISH);
+	event_data.event = event;
+	event_data.event_len = len;
+	mca_event_report_uevent(&event_data);
+	goto onekey_download_exit;
+
+update_error:
+	info->proc_data.firmware_update_state = FIRMWARE_UPDATE_ERROR;
+	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
+		       "POWER_SUPPLY_WLS_FW_STATE=%d",
+		       FIRMWARE_UPDATE_ERROR);
+	event_data.event = event;
+	event_data.event_len = len;
+	mca_event_report_uevent(&event_data);
+	mca_log_err("wireless_check_firmware fail!!!");
 
 onekey_download_exit:
-	ret = mca_wireless_rev_charge_config(false);
-	return ret;
+	cleanup_ret = mca_wireless_rev_charge_config(false);
+	return ret < 0 ? ret : cleanup_ret;
 }
 
 int mca_wireless_rev_update_fw_version(int cmd)

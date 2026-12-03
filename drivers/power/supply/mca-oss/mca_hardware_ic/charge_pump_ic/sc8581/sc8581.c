@@ -147,25 +147,29 @@ static int cp_read_i2c_block_data(struct i2c_client *client, u8 reg,
 	}
 
 	ret = i2c_smbus_read_i2c_block_data(client, reg, len, buf);
-	if (ret < 0) {
-		mca_log_err("I2C SMBus read failed, ret=%d\n", ret);
-		return ret;
+	if (ret != len) {
+		mca_log_err("block read at 0x%02x returned %d, expected %u\n",
+			    reg, ret, len);
+		return ret < 0 ? ret : -EIO;
 	}
 
-	return ret;
+	return 0;
 }
 
 static int cp_update_bits(struct i2c_client *client, u8 reg, u8 mask, u8 val)
 {
+	struct sc8581_device *bq = i2c_get_clientdata(client);
 	u8 tmp;
 	int ret;
 
+	mutex_lock(&bq->io_lock);
 	ret = cp_read_byte(client, reg, &tmp);
-	if (ret)
-		return ret;
-	tmp &= ~mask;
-	tmp |= val & mask;
-	return cp_write_byte(client, reg, tmp);
+	if (!ret) {
+		tmp = (tmp & ~mask) | (val & mask);
+		ret = cp_write_byte(client, reg, tmp);
+	}
+	mutex_unlock(&bq->io_lock);
+	return ret;
 }
 /***********************end **********************/
 
@@ -1024,38 +1028,41 @@ static int sc8581_enable_wpcgate(struct sc8581_device *bq, bool enable)
 
 /* SC8581_OVPGATE_EN */
 
-static int sc8581_enable_ovpgate(struct sc8581_device *bq, bool enable)
+static int sc8581_set_ovpgate_locked(struct sc8581_device *bq, bool enable)
 {
-	int ret = 0;
-	u8 val;
-	int i;
-	bool penable = true;
-	u8 value;
+	u8 val = enable ? SC8581_OVPGATE_EN_MASK : 0;
+	u8 readback;
+	int i, ret = -EIO;
 
-	bq->ovpgate_en = enable;
+	bq->ovpgate_verified = false;
 	if (!bq->i2c_is_working)
 		msleep(30);
 
-	val = enable ? SC8581_OVPGATE_ENABLE : SC8581_OVPGATE_DISABLE;
-	val <<= SC8581_OVPGATE_EN_SHIFT;
-	ret = cp_update_bits(bq->client, SC8581_REG_0B, SC8581_OVPGATE_EN_MASK,
-			     val);
-
 	for (i = 0; i < MCA_SET_OVPGATE_COUNT; i++) {
-		ret = cp_read_byte(bq->client, SC8581_REG_0B, &value);
-		if (!ret) {
-			penable = !!(value & SC8581_OVPGATE_EN_MASK);
-			if (bq->ovpgate_en == penable)
-				break;
-		}
-		mca_log_info("%s count %d, ovpgate_en %d, penable %d\n",
-			     bq->log_tag, i, bq->ovpgate_en, penable);
-
 		ret = cp_update_bits(bq->client, SC8581_REG_0B,
 				     SC8581_OVPGATE_EN_MASK, val);
-		msleep(10);
+		if (!ret)
+			ret = cp_read_byte(bq->client, SC8581_REG_0B, &readback);
+		if (!ret && (readback & SC8581_OVPGATE_EN_MASK) == val) {
+			bq->ovpgate_en = enable;
+			bq->ovpgate_verified = true;
+			return 0;
+		}
+		if (!ret)
+			ret = -EIO;
+		if (i + 1 < MCA_SET_OVPGATE_COUNT)
+			msleep(10);
 	}
-	mca_log_err("%s enable %d\n", bq->log_tag, enable);
+	return ret;
+}
+
+static int sc8581_enable_ovpgate(struct sc8581_device *bq, bool enable)
+{
+	int ret;
+
+	mutex_lock(&bq->ovpgate_lock);
+	ret = sc8581_set_ovpgate_locked(bq, enable);
+	mutex_unlock(&bq->ovpgate_lock);
 	return ret;
 }
 
@@ -1076,18 +1083,26 @@ static int sc8581_get_ovpgate_status(struct sc8581_device *bq, bool *enable)
 	return ret;
 }
 
-#define MANUAL_GATE_MASK 0x38
-static int sc8581_enable_acdrv_manual_ovpgate_wpcgate(struct sc8581_device *bq,
-						      bool enable)
+static int sc8581_restore_gate_config(struct sc8581_device *bq)
 {
-	int ret = 0;
-	u8 val = 0;
+	u8 mask = SC8581_ACDRV_MANUAL_EN_MASK | SC8581_WPCGATE_EN_MASK |
+		  SC8581_OVPGATE_EN_MASK;
+	u8 val = SC8581_ACDRV_MANUAL_EN_MASK | SC8581_WPCGATE_EN_MASK;
+	u8 readback;
+	int ret;
 
-	val = (enable << SC8581_OVPGATE_EN_SHIFT);
-	val |= (enable << SC8581_WPCGATE_EN_SHIFT);
-	val |= (enable << SC8581_ACDRV_MANUAL_EN_SHIFT);
-
-	ret = cp_update_bits(bq->client, SC8581_REG_0B, MANUAL_GATE_MASK, val);
+	mutex_lock(&bq->ovpgate_lock);
+	bq->ovpgate_verified = false;
+	if (bq->ovpgate_en)
+		val |= SC8581_OVPGATE_EN_MASK;
+	ret = cp_update_bits(bq->client, SC8581_REG_0B, mask, val);
+	if (!ret)
+		ret = cp_read_byte(bq->client, SC8581_REG_0B, &readback);
+	if (!ret && ((readback ^ val) & SC8581_OVPGATE_EN_MASK))
+		ret = -EIO;
+	if (!ret)
+		bq->ovpgate_verified = true;
+	mutex_unlock(&bq->ovpgate_lock);
 	return ret;
 }
 
@@ -1514,89 +1529,47 @@ static void sc8581_abnormal_charging_judge(struct sc8581_device *bq, u8 *data)
 static int sc8581_dump_important_regs(struct sc8581_device *bq,
 				      union cp_propval *val)
 {
-	int ret = 0;
-	u8 data[CP_DUMP_REG_LEN] = { 0 };
-	u8 reg[CP_REG_MAX] = { 0 };
-	u8 base_addr;
-	int i = 0;
+	u8 config[CP_DUMP_REG_LEN], status[CP_DUMP_REG_LEN], ident[4];
+	u8 reg[CP_REG_MAX];
+	int ret;
 
-	base_addr = SC8581_REG_00;
-	ret = cp_read_i2c_block_data(bq->client, base_addr, CP_DUMP_REG_LEN,
-				     data);
-	if (ret < 0) {
-		mca_log_err("dump registers failed, base_addr: 0x%02X\n",
-			    base_addr);
-	} else {
-		memcpy(reg, data + 1, 15);
-		for (i = 0; i < CP_DUMP_REG_LEN; i += 8) {
-			mca_log_info(
-				"cp[%s]: [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, "
-				"[0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X",
-				bq->log_tag, base_addr + i, data[i],
-				base_addr + i + 1, data[i + 1],
-				base_addr + i + 2, data[i + 2],
-				base_addr + i + 3, data[i + 3],
-				base_addr + i + 4, data[i + 4],
-				base_addr + i + 5, data[i + 5],
-				base_addr + i + 6, data[i + 6],
-				base_addr + i + 7, data[i + 7]);
-		}
-	}
+	mutex_lock(&bq->ovpgate_lock);
+	ret = cp_read_i2c_block_data(bq->client, SC8581_REG_00,
+				     sizeof(config), config);
+	if (ret)
+		goto unlock;
+	ret = cp_read_i2c_block_data(bq->client, SC8581_REG_10,
+				     sizeof(status), status);
+	if (ret)
+		goto unlock;
+	ret = cp_read_i2c_block_data(bq->client, SC8581_REG_6E,
+				     sizeof(ident), ident);
+	if (ret)
+		goto unlock;
 
-	if (!!(data[11] & SC8581_OVPGATE_EN_MASK) != bq->ovpgate_en) {
-		mca_log_info(
-			"set cp ovpgate not effective, repeat set ovpgate\n");
-		sc8581_enable_ovpgate(bq, bq->ovpgate_en);
-	}
+	mca_log_info("%s [0x00] %*ph [0x10] %*ph [0x6e] %*ph\n",
+		     bq->log_tag, (int)sizeof(config), config,
+		     (int)sizeof(status), status, (int)sizeof(ident), ident);
+	if (!!(config[SC8581_REG_0B] & SC8581_OVPGATE_EN_MASK) != bq->ovpgate_en)
+		ret = sc8581_set_ovpgate_locked(bq, bq->ovpgate_en);
+	else
+		bq->ovpgate_verified = true;
+	mutex_unlock(&bq->ovpgate_lock);
 
-	base_addr = SC8581_REG_10;
-	ret = cp_read_i2c_block_data(bq->client, base_addr, CP_DUMP_REG_LEN,
-				     data);
-	if (ret < 0) {
-		mca_log_err("dump registers failed, base_addr: 0x%02X\n",
-			    base_addr);
-	} else {
-		reg[INT_STAT_REG] = data[SC8581_REG_10 - base_addr];
-		reg[INT_FLAG_REG] = data[SC8581_REG_11 - base_addr];
-		reg[FLT_FLAG_REG] = data[SC8581_REG_13 - base_addr];
-		for (i = 0; i < CP_DUMP_REG_LEN; i += 8) {
-			mca_log_info(
-				"cp[%s]: [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, "
-				"[0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X",
-				bq->log_tag, base_addr + i, data[i],
-				base_addr + i + 1, data[i + 1],
-				base_addr + i + 2, data[i + 2],
-				base_addr + i + 3, data[i + 3],
-				base_addr + i + 4, data[i + 4],
-				base_addr + i + 5, data[i + 5],
-				base_addr + i + 6, data[i + 6],
-				base_addr + i + 7, data[i + 7]);
-		}
-	}
+	memcpy(reg, config + 1, sizeof(config) - 1);
+	reg[INT_STAT_REG] = status[0];
+	reg[INT_FLAG_REG] = status[SC8581_REG_11 - SC8581_REG_10];
+	reg[FLT_FLAG_REG] = status[SC8581_REG_13 - SC8581_REG_10];
+	reg[DEVICE_ID_REG] = ident[0];
+	reg[FAULT_STATUS_REG] = ident[SC8581_REG_70 - SC8581_REG_6E];
 
-	base_addr = SC8581_REG_6E;
-	ret = cp_read_i2c_block_data(bq->client, base_addr, 4, data);
-	if (ret < 0) {
-		mca_log_err("dump registers failed, base_addr: 0x%02X\n",
-			    base_addr);
-	} else {
-		reg[DEVICE_ID_REG] = data[SC8581_REG_6E - base_addr];
-		reg[FAULT_STATUS_REG] = data[SC8581_REG_70 - base_addr];
-		mca_log_info(
-			"cp[%s]: [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X, [0x%02X]=0x%02X",
-			bq->log_tag, base_addr, data[0], base_addr + 1, data[1],
-			base_addr + 2, data[2], base_addr + 3, data[3]);
-	}
-
-	// CONVERTER STATE Register (Address=0Ah)
-	if ((reg[CONVERTER_STATE_REG] & SC8581_CP_SWITCHING_STAT_MASK) == 0) {
-		mca_log_info(
-			"%s cp switching stop, enter abnormal charging judge\n",
-			bq->log_tag);
+	if (!(reg[CONVERTER_STATE_REG] & SC8581_CP_SWITCHING_STAT_MASK))
 		sc8581_abnormal_charging_judge(bq, reg);
-	}
+	return ret;
 
-	return 0;
+unlock:
+	mutex_unlock(&bq->ovpgate_lock);
+	return ret;
 }
 
 static int sc8581_init_int_src(struct sc8581_device *bq)
@@ -1704,7 +1677,7 @@ static int sc8581_configure_device(struct sc8581_device *cp)
 {
 	int ret;
 
-	ret = sc8581_enable_acdrv_manual_ovpgate_wpcgate(cp, 1);
+	ret = sc8581_restore_gate_config(cp);
 	if (ret)
 		return ret;
 	ret = sc8581_set_ss_timeout(cp, SC8581_SS_TIMEOUT_5120MS);
@@ -1790,41 +1763,42 @@ static int sc8581_init_device(struct sc8581_device *cp)
 
 static int cp_charge_detect_device(struct sc8581_device *bq)
 {
-	int ret = 0;
-	u8 data;
-	int retry_cnt = 0;
+	u8 id;
+	int attempt, ret;
 
-	while (retry_cnt < ERROR_RECOVERY_COUNT) {
-		ret = cp_read_byte(bq->client, SC8581_REG_6E, &data);
-		if (ret < 0) {
-			retry_cnt++;
-			msleep(100);
-			mca_log_info(
-				" %s failed to read device id, retry count = %d\n",
-				bq->log_tag, retry_cnt);
-		} else
+	for (attempt = 0; attempt < ERROR_RECOVERY_COUNT; attempt++) {
+		ret = cp_read_byte(bq->client, SC8581_REG_6E, &id);
+		if (!ret)
 			break;
+		if (attempt + 1 < ERROR_RECOVERY_COUNT)
+			msleep(100);
 	}
-
-	if (retry_cnt == ERROR_RECOVERY_COUNT && ret < 0) {
-		mca_log_info("%s failed to detect CP device. retry %d times\n",
-			     bq->log_tag, retry_cnt);
+	if (ret) {
+		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
+				       MCA_EVENT_CP_IIC_ERROR, NULL);
 		return ret;
 	}
 
-	mca_log_info("%s sucess read device id = %x\n", bq->log_tag, data);
-	if (data == SC8585_DEVICE_ID)
-		bq->chip_vendor = SC8585;
-	else if (data == SC8581_DEVICE_ID)
-		bq->chip_vendor = SC8581;
-	else if (data == SC8561_DEVICE_ID)
+	switch (id) {
+	case SC8561_DEVICE_ID:
 		bq->chip_vendor = SC8561;
-	else {
-		mca_log_info("%s device_id is invalid\n", bq->log_tag);
-		return -1;
+		break;
+	case SC8581_DEVICE_ID:
+		bq->chip_vendor = SC8581;
+		break;
+	case SC8585_DEVICE_ID:
+		bq->chip_vendor = SC8585;
+		break;
+	case SY6541_DEVICE_ID:
+		/* This part has a different ADC and protection register map. */
+		mca_log_info("%s detected SY6541, requires its own driver\n",
+			     bq->log_tag);
+		return -ENODEV;
+	default:
+		mca_log_info("%s unknown charge pump ID 0x%02x\n", bq->log_tag, id);
+		return -ENODEV;
 	}
-
-	return ret;
+	return 0;
 }
 
 static int cp_get_adc_data(struct sc8581_device *bq, int channel, u32 *result)
@@ -2111,25 +2085,25 @@ static int ops_cp_enable_ovpgate(bool enable, void *chg_dev)
 static int ops_cp_enable_ovpgate_with_check(int type_temp, bool en,
 					    void *chg_dev)
 {
-	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
+	struct sc8581_device *bq = chg_dev;
+	unsigned long blockers;
 	int ret = 0;
-	static int ovp_type = 0;
-	static bool ovp_enable_flag = true;
 
+	if (type_temp < 0 || type_temp >= BITS_PER_LONG)
+		return -EINVAL;
+
+	mutex_lock(&bq->ovpgate_lock);
+	blockers = bq->ovpgate_blockers;
 	if (en)
-		ovp_type &= ~(1 << type_temp);
+		blockers &= ~BIT(type_temp);
 	else
-		ovp_type |= (1 << type_temp);
+		blockers |= BIT(type_temp);
 
-	if ((!!ovp_type && ovp_enable_flag) ||
-	    (!ovp_type && !ovp_enable_flag)) {
-		ovp_enable_flag = en;
-
-		ret = sc8581_enable_ovpgate(bq, en);
-		if (ret)
-			mca_log_info("%s failed enable cp ovpgate with check\n",
-				     bq->log_tag);
-	}
+	if (!bq->ovpgate_verified || bq->ovpgate_en != !blockers)
+		ret = sc8581_set_ovpgate_locked(bq, !blockers);
+	if (!ret)
+		bq->ovpgate_blockers = blockers;
+	mutex_unlock(&bq->ovpgate_lock);
 	return ret;
 }
 
@@ -2588,6 +2562,10 @@ static int sc8581_probe(struct i2c_client *client,
 	if (!bq)
 		return -ENOMEM;
 
+	mutex_init(&bq->io_lock);
+	mutex_init(&bq->ovpgate_lock);
+	bq->ovpgate_en = true;
+	bq->i2c_is_working = true;
 	bq->client = client;
 	bq->dev = dev;
 	i2c_set_clientdata(client, bq);
@@ -2609,12 +2587,8 @@ static int sc8581_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 	ret = cp_charge_detect_device(bq);
-	if (ret) {
-		mca_log_err("%s failed to detect device\n", bq->log_tag);
-		mca_event_block_notify(MCA_EVENT_TYPE_CP_INFO,
-				       MCA_EVENT_CP_IIC_ERROR, NULL);
+	if (ret)
 		return ret;
-	}
 
 	ret = sc8581_init_device(bq);
 	if (ret) {
@@ -2632,8 +2606,6 @@ static int sc8581_probe(struct i2c_client *client,
 	}
 
 	bq->chip_ok = true;
-	bq->ovpgate_en = true;
-	bq->i2c_is_working = true;
 	ret = platform_class_cp_register_ops(bq->cp_role, &sc8581_chg_ops, bq);
 	if (ret) {
 		sc8581_release_irq(bq);

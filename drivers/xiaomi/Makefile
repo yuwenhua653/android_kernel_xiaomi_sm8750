@@ -8,3 +8,4 @@ obj-y				+= bootmonitor/
 obj-y				+= mi_trace/
 obj-y				+= swinfo/
 obj-$(CONFIG_KSHRINK_SLABD) += kshrink_slabd/
+obj-$(CONFIG_MI_HARDWAREINFO) += hardwareinfo.o

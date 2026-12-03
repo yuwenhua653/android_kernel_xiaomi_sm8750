@@ -14,6 +14,9 @@
 
 #include "thermal_netlink.h"
 
+struct device *thermal_create_abi_device(const char *name,
+					 const struct attribute_group **groups);
+
 /* Default Thermal Governor */
 #if defined(CONFIG_THERMAL_DEFAULT_GOV_STEP_WISE)
 #define DEFAULT_THERMAL_GOVERNOR       "step_wise"

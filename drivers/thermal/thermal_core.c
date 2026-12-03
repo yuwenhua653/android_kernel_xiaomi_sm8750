@@ -821,6 +821,19 @@ static void thermal_release(struct device *dev)
 
 static struct class *thermal_class;
 
+#if IS_ENABLED(CONFIG_MI_THERMAL_INTERFACE)
+/* The core owns the class for the lifetime of the boot. */
+struct device *thermal_create_abi_device(const char *name,
+					 const struct attribute_group **groups)
+{
+	if (!thermal_class)
+		return ERR_PTR(-ENODEV);
+	return device_create_with_groups(thermal_class, NULL, 0, NULL, groups,
+					 "%s", name);
+}
+EXPORT_SYMBOL_GPL(thermal_create_abi_device);
+#endif
+
 static inline
 void print_bind_err_msg(struct thermal_zone_device *tz,
 			struct thermal_cooling_device *cdev, int ret)

@@ -18,6 +18,8 @@
  */
 
 #include <asm-generic/errno-base.h>
+#include <asm/unaligned.h>
+#include <linux/fs.h>
 #include <linux/gpio.h>
 #include <linux/i2c.h>
 #include <linux/regmap.h>
@@ -50,8 +52,8 @@
 #include "inc/sc96281_mtp_program.h"
 #include "inc/sc96281_pgm.h"
 //#include "inc/sc96281_firmware.h"
-#include <linux/mca/common/mca_log.h>
-#include <linux/mca/common/mca_event.h>
+#include <mca/common/mca_log.h>
+#include <mca/common/mca_event.h>
 
 #ifdef USING_BIN_FILE
 #define FIRMWARE_FILE_PATH "/data/misc/sc/sc96281.bin"
@@ -768,70 +770,22 @@ static int mcu_idle_ctrl(struct sc96281 *sc, bool en)
 //***************File api******************
 /*read bin file, do not use in this case*/
 #ifdef USING_BIN_FILE
-static int fp_size(struct file *f)
-{
-	int error = -EBADF;
-	struct kstat stat;
-
-	error = vfs_getattr(&f->f_path, &stat, STATX_SIZE, AT_STATX_FORCE_SYNC);
-
-	if (error == 0) {
-		return stat.size;
-	} else {
-		mca_log_err("get file file stat error\n");
-		return error;
-	}
-}
-
-static int file_read(char *filename, char **buf)
+static int sc96281_read_bin(u8 *image)
 {
 	struct file *fp;
-	//mm_segment_t fs;
-	int size = 0;
 	loff_t pos = 0;
+	ssize_t n = -EINVAL;
 
-	fp = filp_open(filename, O_RDONLY, 0);
-	if (IS_ERR(fp)) {
-		mca_log_err("open %s file error\n", filename);
-		goto end;
-	}
-
-	//fs = get_fs();
-	//set_fs(KERNEL_DS);
-	size = fp_size(fp);
-	if (size <= 0) {
-		mca_log_err("load file:%s error\n", filename);
-		goto error;
-	}
-
-	*buf = kzalloc(size + 1, GFP_KERNEL);
-	kernel_read(fp, *buf, size, &pos);
-
-error:
+	fp = filp_open(FIRMWARE_FILE_PATH, O_RDONLY, 0);
+	if (IS_ERR(fp))
+		return PTR_ERR(fp);
+	if (i_size_read(file_inode(fp)) == CHIP_SIZE)
+		n = kernel_read(fp, image, CHIP_SIZE, &pos);
 	filp_close(fp, NULL);
-	//set_fs(fs);
-end:
-	return size;
+	if (n < 0)
+		return n;
+	return n == CHIP_SIZE ? 0 : -EIO;
 }
-
-static int sc96281_read_bin(struct sc96281 *sc, char *firmware_buf,
-			    uint32_t *firmware_len)
-{
-	char *buf = NULL;
-	int size = 0;
-
-	size = file_read(FIRMWARE_FILE_PATH, &buf);
-	if (size > 0) {
-		memcpy(firmware_buf, buf, size);
-		*firmware_len = size;
-
-		kfree(buf);
-		return 0;
-	}
-
-	return -1;
-}
-
 #endif /* USING_BIN_FILE */
 static int sram_write(struct sc96281 *sc)
 {
@@ -923,7 +877,7 @@ static int crc_check(struct sc96281 *sc, uint8_t margin, uint8_t *buf,
 
 	data32 = 0xFFFFFFFF;
 	for (i = 0; i < (CHIP_SIZE / PGM_WORD); i++) {
-		data32 = sc96281_func_crc32(*(uint32_t *)(buf + i * PGM_WORD),
+		data32 = sc96281_func_crc32(get_unaligned_le32(buf + i * PGM_WORD),
 					    data32);
 	}
 
@@ -947,55 +901,68 @@ int mtp_program(struct sc96281 *sc, bool using_bin)
 	sc->fw_program = true;
 
 #ifdef USING_BIN_FILE
-	firmware_buf = kzalloc(FIRMWARE_SIZE, GFP_KERNEL);
-	memset(firmware_buf, 0x00, FIRMWARE_SIZE);
-	ret = sc96281_read_bin(sc, firmware_buf, &firmware_length);
-	if (ret != 0 || firmware_buf == NULL) {
-		mca_log_err("firmware get error %d\n", ret);
-		goto program_fail;
+	firmware_buf = kmalloc(CHIP_SIZE, GFP_KERNEL);
+	if (!firmware_buf) {
+		ret = -ENOMEM;
+		goto out;
 	}
+	ret = sc96281_read_bin(firmware_buf);
+	if (ret)
+		goto out;
+	firmware_length = CHIP_SIZE;
 #else
 	if (using_bin) {
-		firmware_buf = (uint8_t *)sc->fw_bin;
-		firmware_length = (uint32_t)sc->fw_bin_length;
+		firmware_buf = sc->upload.data;
+		firmware_length = sc->upload.received;
+		if (!mca_wls_upload_ready(&sc->upload)) {
+			ret = -ENODATA;
+			goto out;
+		}
 	} else {
-		firmware_buf = (uint8_t *)sc->fw_data_ptr;
-		firmware_length = (uint32_t)sc->fw_data_size;
+		firmware_buf = sc->fw_data_ptr;
+		firmware_length = sc->fw_data_size;
 	}
 #endif
-	mca_log_err("firmware len ---> %d", firmware_length);
+	if (!firmware_buf || firmware_length != CHIP_SIZE) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = sc96281_rx_set_cmd(sc, AP_CMD_WAIT_FOR_UPDATE);
+	if (ret)
+		goto out;
 
 	//run pgm
 	ret = sram_write(sc);
 	if (ret < 0) {
 		mca_log_err("sram write fail\n");
-		goto program_fail;
+		goto out;
 	}
 
 	ret = fw_program(sc, firmware_buf, firmware_length);
 	if (ret < 0) {
 		mca_log_err("fw program fail\n");
-		goto program_fail;
+		goto out;
 	}
 
 	ret = crc_check(sc, CRC_CHECK_MARGIN0, firmware_buf, firmware_length);
 	if (ret < 0) {
 		mca_log_err("margin 0 check crc fail\n");
-		goto program_fail;
+		goto out;
 	}
 
 	ret = crc_check(sc, CRC_CHECK_MARGIN7, firmware_buf, firmware_length);
 	if (ret < 0) {
 		mca_log_err("margin 7 check crc fail\n");
-		goto program_fail;
+		goto out;
 	}
 
 	mca_log_info("program successful\n");
+out:
+#ifdef USING_BIN_FILE
+	kfree(firmware_buf);
+#endif
+	if (ret)
+		mca_log_err("program fail: %d\n", ret);
 	sc->fw_program = false;
-	return 0;
-
-program_fail:
-	mca_log_err("program fail\n");
-	sc->fw_program = false;
-	return -1;
+	return ret;
 }

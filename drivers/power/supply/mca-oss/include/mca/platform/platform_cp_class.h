@@ -8,6 +8,14 @@ enum mca_cp_role {
 	CP_ROLE_MAX,
 };
 
+/* Values returned by the annibale MCA chip vendor callback. */
+enum mca_cp_vendor {
+	MCA_CP_VENDOR_SC8561 = 1,
+	MCA_CP_VENDOR_SC8581 = 2,
+	MCA_CP_VENDOR_SC8585 = 3,
+	MCA_CP_VENDOR_SY6541 = 5,
+};
+
 enum mca_cp_charge_mode {
 	CP_MODE_FORWARD_4_1 = 0,
 	CP_MODE_FORWARD_2_1,

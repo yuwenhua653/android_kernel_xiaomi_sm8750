@@ -23,7 +23,14 @@ static void synchronize_srcu(test_lock *lock)
 /* PRODUCTION */
 static struct drm_panel panel;
 static struct panel_event_notification notice;
-static int calls;
+static int calls, thermal_calls;
+static void thermal_handler(enum panel_event_notifier_tag tag,
+			    struct panel_event_notification *event, void *owner)
+{
+	assert(tag == PANEL_EVENT_NOTIFICATION_PRIMARY);
+	assert(event == &notice && owner == &thermal_calls);
+	thermal_calls++;
+}
 static void handler(enum panel_event_notifier_tag tag,
 		struct panel_event_notification *event, void *owner)
 {
@@ -46,13 +53,19 @@ static void detach(void *cookie)
 int main(void)
 {
 	test_thread reader, remover;
-	void *cookie;
+	void *cookie, *thermal;
 
 	event_init(&entered);
 	event_init(&release);
 	event_init(&draining);
 	event_init(&finished);
 	notice.panel = &panel;
+	assert(PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL == 6);
+	assert(IS_ERR(panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+		PANEL_EVENT_NOTIFIER_CLIENT_MAX, &panel, thermal_handler, &thermal_calls)));
+	thermal = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+		PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL, &panel, thermal_handler, &thermal_calls);
+	assert(!IS_ERR_OR_NULL(thermal));
 	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
 			PANEL_EVENT_NOTIFIER_CLIENT_BATTERY_CHARGER, &panel, handler, &calls);
 	assert(!IS_ERR_OR_NULL(cookie));
@@ -68,7 +81,10 @@ int main(void)
 	thread_join(reader);
 	thread_join(remover);
 	deliver(NULL);
-	assert(calls == 1 && event_ready(&finished));
+	assert(calls == 1 && thermal_calls == 2 && event_ready(&finished));
+	panel_event_notifier_unregister_sync(thermal);
+	deliver(NULL);
+	assert(thermal_calls == 2);
 	event_destroy(&entered);
 	event_destroy(&release);
 	event_destroy(&draining);

@@ -105,6 +105,7 @@ typedef union {
 } pgmPktType;
 #pragma pack()
 
+int sc96281_rx_set_cmd(struct sc96281 *sc, uint32_t cmd);
 int mtp_program(struct sc96281 *sc, bool using_bin);
 
 #endif

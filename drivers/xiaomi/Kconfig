@@ -9,3 +9,10 @@ source "drivers/xiaomi/mi_trace/Kconfig"
 source "drivers/xiaomi/swinfo/Kconfig"
 
 source "drivers/xiaomi/kshrink_slabd/Kconfig"
+
+config MI_HARDWAREINFO
+	tristate "Xiaomi hardware information minidump"
+	depends on ARCH_QCOM && QCOM_MINIDUMP && !ARCH_QTI_VM
+	help
+	  Provide the hardware_info_to_dump attribute used by Annibale userspace
+	  and publish the accumulated hardware description in Qualcomm minidump.

@@ -8,3 +8,6 @@ sched-walt-$(CONFIG_SCHED_WALT) := walt.o boost.o sched_avg.o walt_halt.o core_c
 
 obj-$(CONFIG_SCHED_WALT_DEBUG) += sched-walt-debug.o
 sched-walt-debug-$(CONFIG_SCHED_WALT_DEBUG) := walt_debug.o preemptirq_long.o
+
+obj-$(CONFIG_MI_SCHED_PENALTY) += sched-penalty.o
+sched-penalty-y := penalty.o
