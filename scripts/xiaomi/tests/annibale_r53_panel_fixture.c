@@ -65,7 +65,11 @@ int main(void)
 		PANEL_EVENT_NOTIFIER_CLIENT_MAX, &panel, thermal_handler, &thermal_calls)));
 	thermal = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
 		PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL, &panel, thermal_handler, &thermal_calls);
+#ifdef CONFIG_MI_THERMAL_INTERFACE_MODULE
 	assert(!IS_ERR_OR_NULL(thermal));
+#else
+	assert(IS_ERR(thermal));
+#endif
 	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
 			PANEL_EVENT_NOTIFIER_CLIENT_BATTERY_CHARGER, &panel, handler, &calls);
 	assert(!IS_ERR_OR_NULL(cookie));
@@ -81,10 +85,15 @@ int main(void)
 	thread_join(reader);
 	thread_join(remover);
 	deliver(NULL);
-	assert(calls == 1 && thermal_calls == 2 && event_ready(&finished));
+	assert(calls == 1 && event_ready(&finished));
+#ifdef CONFIG_MI_THERMAL_INTERFACE_MODULE
+	assert(thermal_calls == 2);
 	panel_event_notifier_unregister_sync(thermal);
 	deliver(NULL);
 	assert(thermal_calls == 2);
+#else
+	assert(!thermal_calls);
+#endif
 	event_destroy(&entered);
 	event_destroy(&release);
 	event_destroy(&draining);

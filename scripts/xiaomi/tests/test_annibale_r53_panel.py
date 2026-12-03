@@ -15,7 +15,9 @@ class PanelNotifierTests(unittest.TestCase):
         registry = source[source.index("struct panel_event_notifier_entry {"):
                           source.index("static int __init")]
         fixture = Path(__file__).with_name("annibale_r53_panel_fixture.c").read_text()
-        compile_run(BASE + fixture.replace("/* PRODUCTION */", public + registry))
+        for config in ("", "#define CONFIG_MI_THERMAL_INTERFACE_MODULE 1\n"):
+            with self.subTest(annibale_thermal=bool(config)):
+                compile_run(BASE + config + fixture.replace("/* PRODUCTION */", public + registry))
 
 
 if __name__ == "__main__":

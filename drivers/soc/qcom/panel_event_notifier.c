@@ -19,8 +19,12 @@ struct panel_event_notifier_entry {
 
 static DEFINE_MUTEX(panel_event_notifier_entries_lock);
 DEFINE_STATIC_SRCU(panel_event_srcu);
-static struct panel_event_notifier_entry
-		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL + 1];
+#if defined(CONFIG_MI_THERMAL_INTERFACE) || defined(CONFIG_MI_THERMAL_INTERFACE_MODULE)
+#define PANEL_EVENT_SLOTS (PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL + 1)
+#else
+#define PANEL_EVENT_SLOTS PANEL_EVENT_NOTIFIER_CLIENT_MAX
+#endif
+static struct panel_event_notifier_entry panel_event_notifier_entries[PANEL_EVENT_SLOTS];
 
 static bool panel_event_notifier_tag_valid(enum panel_event_notifier_tag tag)
 {
@@ -67,9 +71,8 @@ void *panel_event_notifier_register(enum panel_event_notifier_tag tag,
 		return ERR_PTR(-EINVAL);
 	}
 
-	if (client_handle < 0 ||
-			(client_handle >= PANEL_EVENT_NOTIFIER_CLIENT_MAX &&
-			 client_handle != PANEL_EVENT_NOTIFIER_ANNIBALE_THERMAL)) {
+	if (client_handle < 0 || client_handle == PANEL_EVENT_NOTIFIER_CLIENT_MAX ||
+	    (unsigned int)client_handle >= ARRAY_SIZE(panel_event_notifier_entries)) {
 		pr_err("Invalid client handle used for registering\n");
 		return ERR_PTR(-EINVAL);
 	}
