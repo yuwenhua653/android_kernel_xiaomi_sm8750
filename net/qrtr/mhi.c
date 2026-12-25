@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/jiffies.h>
 #include <linux/mhi.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -11,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/skbuff.h>
 #include <linux/of.h>
+#include <linux/wait.h>
 #include <net/sock.h>
 
 #include "qrtr.h"
@@ -20,7 +22,8 @@ struct qrtr_mhi_dev {
 	struct mhi_device *mhi_dev;
 	struct device *dev;
 	struct completion prepared;
-	struct completion ringfull;
+	wait_queue_head_t tx_wait;
+	bool stopping;
 };
 
 /* From MHI to QRTR */
@@ -30,7 +33,7 @@ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
 	int rc;
 
-	if (!qdev || mhi_res->transaction_status)
+	if (!qdev || READ_ONCE(qdev->stopping) || mhi_res->transaction_status)
 		return;
 
 	rc = qrtr_endpoint_post(&qdev->ep, mhi_res->buf_addr,
@@ -50,53 +53,75 @@ static void qcom_mhi_qrtr_ul_callback(struct mhi_device *mhi_dev,
 		sock_put(skb->sk);
 	consume_skb(skb);
 
-	complete_all(&qdev->ringfull);
+	if (qdev)
+		wake_up_all(&qdev->tx_wait);
 }
 
-/* Send data over MHI */
-static int __qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
+/* QRTR holds ep_lock across xmit. Wake both waits before unregistering. */
+static void qrtr_mhi_stop(struct qrtr_mhi_dev *qdev)
 {
-	struct qrtr_mhi_dev *qdev = container_of(ep, struct qrtr_mhi_dev, ep);
-	int rc;
-
-	if (skb->sk)
-		sock_hold(skb->sk);
-
-	rc = wait_for_completion_interruptible(&qdev->prepared);
-	if (rc)
-		goto free_skb;
-
-	rc = skb_linearize(skb);
-	if (rc)
-		goto free_skb;
-
-	rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
-			   MHI_EOT);
-	if (rc && rc != -EAGAIN)
-		goto free_skb;
-
-	return rc;
-
-free_skb:
-	if (skb->sk)
-		sock_put(skb->sk);
-	kfree_skb(skb);
-
-	return rc;
+	WRITE_ONCE(qdev->stopping, true);
+	complete_all(&qdev->prepared);
+	wake_up_all(&qdev->tx_wait);
+	qrtr_endpoint_unregister(&qdev->ep);
 }
 
 static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 {
 	struct qrtr_mhi_dev *qdev = container_of(ep, struct qrtr_mhi_dev, ep);
+	unsigned long deadline;
+	long left;
 	int rc;
 
-	do {
-		reinit_completion(&qdev->ringfull);
-		rc = __qcom_mhi_qrtr_send(ep, skb);
-		if (rc == -EAGAIN)
-			wait_for_completion(&qdev->ringfull);
-	} while (rc == -EAGAIN);
+	rc = wait_for_completion_interruptible(&qdev->prepared);
+	if (rc)
+		goto free_skb;
 
+	if (READ_ONCE(qdev->stopping)) {
+		rc = -ENODEV;
+		goto free_skb;
+	}
+
+	rc = skb_linearize(skb);
+	if (rc)
+		goto free_skb;
+
+	/* A full ring does not consume the skb. One hold spans all retries. */
+	if (skb->sk)
+		sock_hold(skb->sk);
+
+	deadline = jiffies + msecs_to_jiffies(5000);
+	for (;;) {
+		if (READ_ONCE(qdev->stopping)) {
+			rc = -ENODEV;
+			break;
+		}
+		rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb,
+				   skb->len, MHI_EOT);
+		if (!rc)
+			return 0;
+		if (rc != -EAGAIN)
+			break;
+
+		left = (long)(deadline - jiffies);
+		if (left <= 0) {
+			rc = -ETIMEDOUT;
+			break;
+		}
+		left = wait_event_interruptible_timeout(qdev->tx_wait,
+				READ_ONCE(qdev->stopping) ||
+				!mhi_queue_is_full(qdev->mhi_dev, DMA_TO_DEVICE),
+				left);
+		if (left <= 0) {
+			rc = left ? (int)left : -ETIMEDOUT;
+			break;
+		}
+	}
+
+	if (skb->sk)
+		sock_put(skb->sk);
+free_skb:
+	kfree_skb(skb);
 	return rc;
 }
 
@@ -110,13 +135,16 @@ static void qrtr_mhi_of_parse(struct mhi_device *mhi_dev,
 	int rc;
 
 	*net_id = QRTR_EP_NET_ID_AUTO;
+	*rt = false;
+	if (!mhi_cntrl->cntrl_dev || !dev_is_pci(mhi_cntrl->cntrl_dev))
+		return;
 
 	np = of_find_compatible_node(np, NULL, "qcom,qrtr-mhi");
 	if (!np)
 		return;
 
 	rc = of_property_read_u32(np, "qcom,dev-id", &dev_id);
-	if (!rc) {
+	if (!rc && of_device_is_available(np)) {
 		pci_device = to_pci_dev(mhi_cntrl->cntrl_dev);
 		if (pci_device->device == dev_id) {
 			rc = of_property_read_u32(np, "qcom,net-id", &nid);
@@ -144,7 +172,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	qdev->dev = &mhi_dev->dev;
 	qdev->ep.xmit = qcom_mhi_qrtr_send;
 	init_completion(&qdev->prepared);
-	init_completion(&qdev->ringfull);
+	init_waitqueue_head(&qdev->tx_wait);
 
 	dev_set_drvdata(&mhi_dev->dev, qdev);
 
@@ -152,26 +180,30 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 
 	rc = qrtr_endpoint_register(&qdev->ep, net_id, rt, NULL);
 	if (rc)
-		return rc;
+		goto clear_data;
 
 	/* start channels */
 	rc = mhi_prepare_for_transfer_autoqueue(mhi_dev);
 	if (rc) {
-		qrtr_endpoint_unregister(&qdev->ep);
-		return rc;
+		qrtr_mhi_stop(qdev);
+		goto clear_data;
 	}
 	complete_all(&qdev->prepared);
 
 	dev_dbg(qdev->dev, "Qualcomm MHI QRTR driver probed\n");
 
 	return 0;
+
+clear_data:
+	dev_set_drvdata(&mhi_dev->dev, NULL);
+	return rc;
 }
 
 static void qcom_mhi_qrtr_remove(struct mhi_device *mhi_dev)
 {
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
 
-	qrtr_endpoint_unregister(&qdev->ep);
+	qrtr_mhi_stop(qdev);
 	mhi_unprepare_from_transfer(mhi_dev);
 	dev_set_drvdata(&mhi_dev->dev, NULL);
 }

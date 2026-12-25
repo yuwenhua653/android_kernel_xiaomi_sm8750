@@ -77,27 +77,15 @@ static int qcom_reboot_reason_probe(struct platform_device *pdev)
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,no-nvmem-cell-support"))
 		reboot->nvmem_cell = NULL;
 	else {
-		reboot->nvmem_cell = nvmem_cell_get(reboot->dev, "restart_reason");
+		reboot->nvmem_cell = devm_nvmem_cell_get(reboot->dev, "restart_reason");
 		if (IS_ERR(reboot->nvmem_cell))
 			return PTR_ERR(reboot->nvmem_cell);
 	}
 
 	reboot->reboot_nb.notifier_call = qcom_reboot_reason_reboot;
 	reboot->reboot_nb.priority = 255;
-	register_reboot_notifier(&reboot->reboot_nb);
-
-	platform_set_drvdata(pdev, reboot);
-
-	return 0;
-}
-
-static int qcom_reboot_reason_remove(struct platform_device *pdev)
-{
-	struct qcom_reboot_reason *reboot = platform_get_drvdata(pdev);
-
-	unregister_reboot_notifier(&reboot->reboot_nb);
-
-	return 0;
+	/* Release the notifier before dropping the cell and its owner. */
+	return devm_register_reboot_notifier(reboot->dev, &reboot->reboot_nb);
 }
 
 static const struct of_device_id of_qcom_reboot_reason_match[] = {
@@ -108,7 +96,6 @@ MODULE_DEVICE_TABLE(of, of_qcom_reboot_reason_match);
 
 static struct platform_driver qcom_reboot_reason_driver = {
 	.probe = qcom_reboot_reason_probe,
-	.remove = qcom_reboot_reason_remove,
 	.driver = {
 		.name = "qcom-reboot-reason",
 		.of_match_table = of_match_ptr(of_qcom_reboot_reason_match),

@@ -243,12 +243,31 @@ static bool pmic_pon_entry_is_important(const struct pmic_pon_log_entry *entry)
 	return false;
 }
 
+/* Positive short reads cannot supply a complete register or FIFO fragment. */
+static int pmic_pon_read(struct nvmem_device *nvmem, unsigned int addr,
+			 unsigned int len, void *buf)
+{
+	int ret;
+
+	if (!len || addr < REG_SDAM_COUNT || addr > REG_FIFO_DATA_END ||
+	    len > REG_FIFO_DATA_END - addr + 1)
+		return -EINVAL;
+
+	ret = nvmem_device_read(nvmem, addr, len, buf);
+	if (ret < 0)
+		return ret;
+	return (unsigned int)ret == len ? 0 : -EIO;
+}
+
 static int pmic_pon_log_read_entry(struct pmic_pon_log_dev *pon_dev,
 		u32 entry_start_index, struct pmic_pon_log_entry *entry)
 {
 	u8 *buf = (u8 *)entry;
 	int ret, len, fifo_total_size, entry_start_sdam, entry_start_addr, i;
 
+	if (pon_dev->sdam_fifo_count <= 0 ||
+	    pon_dev->sdam_fifo_count > pon_dev->nvmem_count)
+		return -EINVAL;
 	fifo_total_size = FIFO_SIZE * pon_dev->sdam_fifo_count;
 	entry_start_index = entry_start_index % fifo_total_size;
 	entry_start_sdam = entry_start_index / FIFO_SIZE;
@@ -258,15 +277,15 @@ static int pmic_pon_log_read_entry(struct pmic_pon_log_dev *pon_dev,
 	if (entry_start_addr + FIFO_ENTRY_SIZE - 1 > REG_FIFO_DATA_END) {
 		/* The entry continues beyond the end of this SDAM */
 		len = FIFO_SIZE - (entry_start_index % FIFO_SIZE);
-		ret = nvmem_device_read(pon_dev->nvmem[entry_start_sdam],
+		ret = pmic_pon_read(pon_dev->nvmem[entry_start_sdam],
 					entry_start_addr, len, buf);
 		if (ret < 0)
 			return ret;
 		i = (entry_start_sdam + 1) % pon_dev->sdam_fifo_count;
-		ret = nvmem_device_read(pon_dev->nvmem[i], REG_FIFO_DATA_START,
+		ret = pmic_pon_read(pon_dev->nvmem[i], REG_FIFO_DATA_START,
 					FIFO_ENTRY_SIZE - len, &buf[len]);
 	} else {
-		ret = nvmem_device_read(pon_dev->nvmem[entry_start_sdam],
+		ret = pmic_pon_read(pon_dev->nvmem[entry_start_sdam],
 					entry_start_addr, FIFO_ENTRY_SIZE, buf);
 	}
 
@@ -481,6 +500,9 @@ static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
 	else
 		pr_debug("PMIC PON log: %s\n", buf);
 
+	if (!ipc_log)
+		return 0;
+
 	if (entry->state < ARRAY_SIZE(pmic_pon_state_label))
 		ipc_log_string(ipc_log, "State=%s; %s\n",
 				pmic_pon_state_label[entry->state], buf);
@@ -493,11 +515,19 @@ static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
 
 static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 {
-	int ret, i, addr_end, sdam_end, fifo_index_start, fifo_index_end, index;
+	int ret, i, addr_end, sdam_end;
+	unsigned int fifo_index_start, fifo_index_end, fifo_size, index;
 	struct pmic_pon_log_entry entry;
 	u8 buf;
 
-	ret = nvmem_device_read(pon_dev->nvmem[0], REG_PUSH_PTR, 1, &buf);
+	if (pon_dev->sdam_fifo_count <= 0 ||
+	    pon_dev->sdam_fifo_count > pon_dev->nvmem_count)
+		return -EINVAL;
+	fifo_size = FIFO_SIZE * pon_dev->sdam_fifo_count;
+	if (pon_dev->log_max_entries != (int)(fifo_size / FIFO_ENTRY_SIZE))
+		return -EINVAL;
+
+	ret = pmic_pon_read(pon_dev->nvmem[0], REG_PUSH_PTR, 1, &buf);
 	if (ret < 0)
 		return ret;
 	addr_end = buf;
@@ -508,7 +538,7 @@ static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 		return -EINVAL;
 	}
 
-	ret = nvmem_device_read(pon_dev->nvmem[0], REG_PUSH_SDAM_NUM, 1, &buf);
+	ret = pmic_pon_read(pon_dev->nvmem[0], REG_PUSH_SDAM_NUM, 1, &buf);
 	if (ret < 0)
 		return ret;
 	sdam_end = buf;
@@ -525,10 +555,8 @@ static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 	 * Calculate the FIFO start index from the end index assuming that the
 	 * FIFO is full.
 	 */
-	fifo_index_start = fifo_index_end
-				- pon_dev->log_max_entries * FIFO_ENTRY_SIZE;
-	if (fifo_index_start < 0)
-		fifo_index_start += FIFO_SIZE * pon_dev->sdam_fifo_count;
+	fifo_index_start = (fifo_index_end + fifo_size -
+			    pon_dev->log_max_entries * FIFO_ENTRY_SIZE) % fifo_size;
 
 	for (i = 0; i < pon_dev->log_max_entries; i++) {
 		index = fifo_index_start + i * FIFO_ENTRY_SIZE;
@@ -551,6 +579,8 @@ static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev)
 		if (ret < 0)
 			return ret;
 
+		if (pon_dev->log_len >= pon_dev->log_max_entries)
+			return -EOVERFLOW;
 		pon_dev->log[pon_dev->log_len++] = entry;
 	}
 
@@ -665,8 +695,8 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "failed to get nvmem count, ret=%d\n",
 				ret);
 		return ret;
-	} else if (ret == 0) {
-		dev_err(&pdev->dev, "nvmem property empty\n");
+	} else if (!ret || ret > U8_MAX + 1) {
+		dev_err(&pdev->dev, "invalid number of SDAMs: %d\n", ret);
 		return -EINVAL;
 	}
 	pon_dev->nvmem_count = ret;
@@ -677,12 +707,19 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	for (i = 0; i < pon_dev->nvmem_count; i++) {
-		scnprintf(buf, ARRAY_SIZE(buf), "pon_log%d", i);
+		/*
+		 * Choose the DT name before lookup. A missing name can itself
+		 * yield -EPROBE_DEFER through the global NVMEM name lookup.
+		 */
+		if (!i && of_property_match_string(pdev->dev.of_node, "nvmem-names",
+						   "pon_log0") < 0 &&
+		    of_property_match_string(pdev->dev.of_node, "nvmem-names",
+					     "pon_log") >= 0)
+			strscpy(buf, "pon_log", sizeof(buf));
+		else
+			scnprintf(buf, sizeof(buf), "pon_log%d", i);
+
 		pon_dev->nvmem[i] = devm_nvmem_device_get(&pdev->dev, buf);
-		if (IS_ERR(pon_dev->nvmem[i]) && i == 0 &&
-		    PTR_ERR(pon_dev->nvmem[i]) != EPROBE_DEFER)
-			pon_dev->nvmem[i] = devm_nvmem_device_get(&pdev->dev,
-								  "pon_log");
 		if (IS_ERR(pon_dev->nvmem[i])) {
 			ret = PTR_ERR(pon_dev->nvmem[i]);
 			if (ret != -EPROBE_DEFER)
@@ -693,7 +730,7 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 	}
 
 	/* Read how many SDAMs are used for the PON log in PMIC hardware */
-	ret = nvmem_device_read(pon_dev->nvmem[0], REG_SDAM_COUNT, 1, &reg);
+	ret = pmic_pon_read(pon_dev->nvmem[0], REG_SDAM_COUNT, 1, &reg);
 	if (ret < 0)
 		return ret;
 	pon_dev->sdam_fifo_count = reg + 1;
@@ -712,7 +749,8 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pon_dev->ipc_log = ipc_log_context_create(IPC_LOG_PAGES, "pmic_pon", 0);
-	platform_set_drvdata(pdev, pon_dev);
+	if (!pon_dev->ipc_log)
+		dev_warn(&pdev->dev, "IPC log unavailable, retaining PMIC fault checks\n");
 
 	ret = pmic_pon_log_parse(pon_dev);
 	if (ret < 0)
@@ -722,14 +760,22 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,pmic-fault-panic"))
 		pmic_pon_log_fault_panic(pon_dev);
 
-	return ret;
+	if (ret) {
+		if (pon_dev->ipc_log)
+			ipc_log_context_destroy(pon_dev->ipc_log);
+		return ret;
+	}
+
+	platform_set_drvdata(pdev, pon_dev);
+	return 0;
 }
 
 static int pmic_pon_log_remove(struct platform_device *pdev)
 {
 	struct pmic_pon_log_dev *pon_dev = platform_get_drvdata(pdev);
 
-	ipc_log_context_destroy(pon_dev->ipc_log);
+	if (pon_dev->ipc_log)
+		ipc_log_context_destroy(pon_dev->ipc_log);
 
 	return 0;
 }

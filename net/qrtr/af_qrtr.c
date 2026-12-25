@@ -179,6 +179,7 @@ static struct work_struct qrtr_backup_work;
  * @read_data: scheduled work for recv work
  * @say_hello: scheduled work for initiating hello
  * @ws: wakeupsource avoid system suspend
+ * @no_wake_svc: services excluded from AP wakeup
  * @ilc: ipc logging context reference
  */
 struct qrtr_node {
@@ -568,9 +569,10 @@ static void qrtr_tx_resume(struct qrtr_node *node, struct sk_buff *skb)
 /**
  * qrtr_tx_wait() - flow control for outgoing packets
  * @node:	qrtr_node that the packet is to be send to
- * @dest_node:	node id of the destination
- * @dest_port:	port number of the destination
+ * @to: destination node and port
+ * @sk: sending socket
  * @type:	type of message
+ * @flags: send flags used to determine the socket timeout
  *
  * The flow control scheme is based around the low and high "watermarks". When
  * the low watermark is passed the confirm_rx flag is set on the outgoing
@@ -782,6 +784,16 @@ static int qrtr_pad_word_pskb(struct sk_buff *skb)
 	return 0;
 }
 
+/* A failed HELLO may race with an endpoint being detached. */
+static void qrtr_retry_hello(struct qrtr_node *node)
+{
+	mutex_lock(&node->ep_lock);
+	atomic_dec(&node->hello_sent);
+	if (node->ep)
+		kthread_queue_work(&node->kworker, &node->say_hello);
+	mutex_unlock(&node->ep_lock);
+}
+
 /* Pass an outgoing packet socket buffer to the endpoint driver. */
 static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			     int type, struct sockaddr_qrtr *from,
@@ -846,8 +858,8 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		rc = skb_put_padto(skb, ALIGN(len, 4) + sizeof(*hdr));
 
 	if (rc) {
-		pr_err("%s: failed to pad size %u to %u rc:%d\n", __func__,
-		       skb->len, ALIGN(skb->len, 4), rc);
+		/* skb_put_padto() consumes the skb on failure. */
+		pr_err("%s: failed to pad payload size %zu rc:%d\n", __func__, len, rc);
 	} else {
 		mutex_lock(&node->ep_lock);
 		rc = -ENODEV;
@@ -861,10 +873,8 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	 * confirm_rx flag if we dropped this one */
 	if (rc && confirm_rx)
 		qrtr_tx_flow_failed(node, to->sq_node, to->sq_port);
-	if (rc && type == QRTR_TYPE_HELLO) {
-		atomic_dec(&node->hello_sent);
-		kthread_queue_work(&node->kworker, &node->say_hello);
-	}
+	if (rc && type == QRTR_TYPE_HELLO)
+		qrtr_retry_hello(node);
 
 	return rc;
 }
@@ -914,7 +924,7 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
  *
  * @data: Starting address of the packet which points to router header.
  *
- * @returns: potential packet size on success, < 0 on error.
+ * Return: potential packet size on success, < 0 on error.
  *
  * This function is used by the underlying transport abstraction layer to
  * peek into the potential packet size of an incoming packet. This information
@@ -1367,7 +1377,7 @@ static void qrtr_hello_work(struct kthread_work *work)
 /**
  * qrtr_endpoint_register() - register a new endpoint
  * @ep: endpoint to register
- * @nid: desired node id; may be QRTR_EP_NID_AUTO for auto-assignment
+ * @net_id: network cluster identifier
  * @rt: flag to notify real time low latency endpoint
  * @no_wake: array of services to not wake up
  * Return: 0 on success; negative error code on failure
