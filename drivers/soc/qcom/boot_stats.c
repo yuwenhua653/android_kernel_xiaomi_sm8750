@@ -32,48 +32,46 @@ static void __iomem *mpm_counter_base;
 static uint32_t mpm_counter_freq;
 static struct boot_stats __iomem *boot_stats;
 
-static int mpm_parse_dt(void)
+static int __init mpm_parse_dt(void)
 {
-	struct device_node *np_imem, *np_mpm2;
+	struct device_node *imem, *mpm;
+	struct resource res;
+	int ret = -ENODEV;
 
-	np_imem = of_find_compatible_node(NULL, NULL,
-				"qcom,msm-imem-boot_stats");
-	if (!np_imem) {
-		pr_err("can't find qcom,msm-imem node\n");
+	imem = of_find_compatible_node(NULL, NULL, "qcom,msm-imem-boot_stats");
+	if (!imem)
 		return -ENODEV;
+	mpm = of_find_compatible_node(NULL, NULL, "qcom,mpm2-sleep-counter");
+	if (!mpm || !of_device_is_available(imem) || !of_device_is_available(mpm))
+		goto put;
+
+	/* Validate both windows before mapping either. Only the first four
+	 * IMEM words are read, even on older layouts without vendor_boot.
+	 */
+	ret = -EINVAL;
+	if (of_address_to_resource(imem, 0, &res) ||
+	    !IS_ALIGNED(res.start, sizeof(u32)) ||
+	    resource_size(&res) < offsetofend(struct boot_stats, bootloader_load_boot_end) ||
+	    of_address_to_resource(mpm, 0, &res) ||
+	    !IS_ALIGNED(res.start, sizeof(u32)) || resource_size(&res) < sizeof(u32) ||
+	    of_property_read_u32(mpm, "clock-frequency", &mpm_counter_freq) ||
+	    !mpm_counter_freq)
+		goto put;
+
+	ret = -ENOMEM;
+	boot_stats = of_iomap(imem, 0);
+	if (!boot_stats)
+		goto put;
+	mpm_counter_base = of_iomap(mpm, 0);
+	if (!mpm_counter_base) {
+		iounmap(boot_stats);
+		goto put;
 	}
-	boot_stats = of_iomap(np_imem, 0);
-	if (!boot_stats) {
-		pr_err("boot_stats: Can't map imem\n");
-		goto err1;
-	}
-
-	np_mpm2 = of_find_compatible_node(NULL, NULL,
-				"qcom,mpm2-sleep-counter");
-	if (!np_mpm2) {
-		pr_err("mpm_counter: can't find DT node\n");
-		goto err1;
-	}
-
-	if (of_property_read_u32(np_mpm2, "clock-frequency", &mpm_counter_freq))
-		goto err2;
-
-	if (of_get_address(np_mpm2, 0, NULL, NULL)) {
-		mpm_counter_base = of_iomap(np_mpm2, 0);
-		if (!mpm_counter_base) {
-			pr_err("mpm_counter: can't map counter base\n");
-			goto err2;
-		}
-	} else
-		goto err2;
-
-	return 0;
-
-err2:
-	of_node_put(np_mpm2);
-err1:
-	of_node_put(np_imem);
-	return -ENODEV;
+	ret = 0;
+put:
+	of_node_put(mpm);
+	of_node_put(imem);
+	return ret;
 }
 
 static void print_boot_stats(void)
@@ -97,7 +95,7 @@ static int __init boot_stats_init(void)
 
 	ret = mpm_parse_dt();
 	if (ret < 0)
-		return -ENODEV;
+		return ret;
 
 	print_boot_stats();
 	iounmap(boot_stats);

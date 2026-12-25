@@ -7,6 +7,8 @@
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/mm.h>
+#include <linux/highmem.h>
+#include <linux/xarray.h>
 #include <linux/skbuff.h>
 #include <linux/rpmsg.h>
 #include <linux/cdev.h>
@@ -70,7 +72,7 @@ static DEFINE_SPINLOCK(glink_pkt_endpoint_lock);
  * @node: holds channel strings through the last open file
  * @port: fully registered port in the platform driver's list
  * @online: allow new opens while published
- * @pending: zero-copy packets awaiting completion
+ * @generation: invalidate pending receive slots after remote restart
  * @dev:	glink pkt device
  * @cdev:	cdev for the glink pkt device
  * @lock:	synchronization of @rpdev and @open_tout modifications
@@ -112,7 +114,7 @@ struct glink_pkt_device {
 
 	spinlock_t queue_lock;
 	struct sk_buff_head queue;
-	struct sk_buff_head pending;
+	u64 generation;
 	wait_queue_head_t readq;
 	int sig_change;
 	bool fragmented_read;
@@ -178,42 +180,36 @@ static ssize_t open_timeout_show(struct device *dev,
 
 static DEVICE_ATTR_RW(open_timeout);
 
+/* Keep the skb allocation owned by the networking core. The deferred
+ * GLINK buffer is a separate transport object, never an skb head.
+ */
+struct glink_pkt_rx {
+	void *data;
+	unsigned int len;
+};
+
+#define GLINK_PKT_RX(skb) ((struct glink_pkt_rx *)((skb)->cb))
+
 static void glink_pkt_kfree_skb(struct glink_pkt_device *gpdev, struct sk_buff *skb)
 {
 	int ret;
 
 	if (gpdev->rx_done) {
-		GLINK_PKT_INFO("channel:%s\n", gpdev->ch_name);
-		ret = qcom_glink_rx_done(gpdev->rpdev->ept, skb->data);
+		ret = qcom_glink_rx_done(gpdev->rpdev->ept, GLINK_PKT_RX(skb)->data);
 		if (ret < 0)
 			GLINK_PKT_INFO("Failed channel:%s ret:%d\n", gpdev->ch_name, ret);
-		/*
-		 * Data memory is freed by qcom_glink_rx_done(), reset the
-		 * skb data pointers so kfree_skb() does not try to free
-		 * a second time.
-		 */
-		skb->head = NULL;
-		skb->data = NULL;
 	}
 	kfree_skb(skb);
 }
 
-struct glink_pkt_zerocopy_cb {
-	unsigned long leading_page;
-	unsigned long trailing_page;
-	unsigned long address;
-	unsigned long length;
-};
-
 static void glink_pkt_clear_queues(struct glink_pkt_device *gpdev)
 {
-	struct sk_buff_head queue, pending;
+	struct sk_buff_head queue;
 	struct sk_buff *skb;
 	unsigned long flags;
 
 	lockdep_assert_held(&gpdev->lock);
 	__skb_queue_head_init(&queue);
-	__skb_queue_head_init(&pending);
 	spin_lock_irqsave(&gpdev->queue_lock, flags);
 	if (gpdev->rskb) {
 		__skb_queue_tail(&queue, gpdev->rskb);
@@ -222,20 +218,10 @@ static void glink_pkt_clear_queues(struct glink_pkt_device *gpdev)
 		gpdev->rdata_len = 0;
 	}
 	skb_queue_splice_tail_init(&gpdev->queue, &queue);
-	skb_queue_splice_tail_init(&gpdev->pending, &pending);
 	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
 
 	while ((skb = __skb_dequeue(&queue)))
 		glink_pkt_kfree_skb(gpdev, skb);
-	while ((skb = __skb_dequeue(&pending))) {
-		struct glink_pkt_zerocopy_cb *cb = (void *)skb->cb;
-
-		if (cb->trailing_page)
-			free_page(cb->trailing_page);
-		if (cb->leading_page)
-			free_page(cb->leading_page);
-		glink_pkt_kfree_skb(gpdev, skb);
-	}
 }
 
 static int glink_pkt_rpdev_no_copy_cb(struct glink_pkt_device *gpdev, void *buf, int len)
@@ -251,11 +237,9 @@ static int glink_pkt_rpdev_no_copy_cb(struct glink_pkt_device *gpdev, void *buf,
 		return -ENOMEM;
 	}
 
-	skb->head = buf;
-	skb->data = buf;
-	skb_reset_tail_pointer(skb);
-	skb_set_end_offset(skb, len);
-	skb_put(skb, len);
+	BUILD_BUG_ON(sizeof(struct glink_pkt_rx) > sizeof(skb->cb));
+	GLINK_PKT_RX(skb)->data = buf;
+	GLINK_PKT_RX(skb)->len = len;
 
 	spin_lock_irqsave(&gpdev->queue_lock, flags);
 	skb_queue_tail(&gpdev->queue, skb);
@@ -282,6 +266,8 @@ static int glink_pkt_rpdev_copy_cb(struct glink_pkt_device *gpdev, void *buf, in
 	}
 
 	skb_put_data(skb, buf, len);
+	GLINK_PKT_RX(skb)->data = skb->data;
+	GLINK_PKT_RX(skb)->len = len;
 
 	spin_lock_irqsave(&gpdev->queue_lock, flags);
 	skb_queue_tail(&gpdev->queue, skb);
@@ -295,7 +281,7 @@ static int glink_pkt_rpdev_copy_cb(struct glink_pkt_device *gpdev, void *buf, in
 	return 0;
 }
 
-/* Signal callbacks can outlive the RPMSG binding. Compare opaque keys only,
+/* During teardown, compare opaque keys only. In particular,
  * never dereference a retired endpoint or another driver's private data.
  */
 static struct glink_pkt_device *glink_pkt_lookup(struct rpmsg_device *rpdev)
@@ -314,6 +300,9 @@ static int glink_pkt_rpdev_cb(struct rpmsg_device *rpdev, void *buf, int len,
 {
 	struct glink_pkt_device *gpdev;
 	int ret = -ENETRESET;
+
+	if (!buf || len <= 0)
+		return -EINVAL;
 
 	rcu_read_lock();
 	gpdev = glink_pkt_lookup(rpdev);
@@ -361,10 +350,17 @@ static int glink_pkt_rpdev_probe(struct rpmsg_device *rpdev)
 	if (!strcmp(gpdev->edge, "slate")) {
 		gpdev->rx_done = false;
 	} else {
-		gpdev->rx_done = (qcom_glink_rx_done_supported(rpdev->ept) > 0) ? true : false;
-		qcom_glink_register_signals_cb(rpdev->ept, glink_pkt_rpdev_sigs);
+		int ret = qcom_glink_register_signals_cb(rpdev->ept, glink_pkt_rpdev_sigs);
+
+		if (ret) {
+			gpdev->rpdev = NULL;
+			mutex_unlock(&gpdev->lock);
+			return ret;
+		}
+		gpdev->rx_done = qcom_glink_rx_done_supported(rpdev->ept);
 	}
 
+	gpdev->generation++;
 	mutex_unlock(&gpdev->lock);
 
 	spin_lock(&glink_pkt_endpoint_lock);
@@ -503,6 +499,8 @@ static ssize_t glink_pkt_read(struct file *file,
 	int ret = 0;
 	int use;
 
+	if (!count)
+		return 0;
 	if (!gpdev || refcount_read(&gpdev->refcount) == 1) {
 		GLINK_PKT_ERR("invalid device handle\n");
 		return -EINVAL;
@@ -548,6 +546,10 @@ static ssize_t glink_pkt_read(struct file *file,
 
 	if (mutex_lock_interruptible(&gpdev->lock))
 		return -ERESTARTSYS;
+	if (!completion_done(&gpdev->ch_open) || !gpdev->rpdev) {
+		mutex_unlock(&gpdev->lock);
+		return -ENETRESET;
+	}
 
 	mutex_lock(&gpdev->rskb_read_lock);
 	spin_lock_irq(&gpdev->queue_lock);
@@ -559,15 +561,18 @@ static ssize_t glink_pkt_read(struct file *file,
 			mutex_unlock(&gpdev->lock);
 			return 0;
 		}
-		gpdev->rdata = gpdev->rskb->data;
-		gpdev->rdata_len = gpdev->rskb->len;
+		gpdev->rdata = GLINK_PKT_RX(gpdev->rskb)->data;
+		gpdev->rdata_len = GLINK_PKT_RX(gpdev->rskb)->len;
 	}
 	spin_unlock_irq(&gpdev->queue_lock);
 
 	use = min_t(size_t, count, gpdev->rdata_len);
 
-	if (copy_to_user(buf, gpdev->rdata, use))
-		ret = -EFAULT;
+	if (copy_to_user(buf, gpdev->rdata, use)) {
+		mutex_unlock(&gpdev->rskb_read_lock);
+		mutex_unlock(&gpdev->lock);
+		return -EFAULT;
+	}
 
 	spin_lock_irq(&gpdev->queue_lock);
 	gpdev->rdata += use;
@@ -586,7 +591,7 @@ static ssize_t glink_pkt_read(struct file *file,
 		glink_pkt_kfree_skb(gpdev, skb);
 	mutex_unlock(&gpdev->rskb_read_lock);
 
-	ret = (ret < 0) ? ret : use;
+	ret = use;
 	GLINK_PKT_INFO("end for %s by %s:%d ret[%d], remaining[%lu]\n", gpdev->ch_name,
 		       current->comm, task_pid_nr(current), ret, gpdev->rdata_len);
 
@@ -619,6 +624,8 @@ static ssize_t glink_pkt_write(struct file *file,
 	}
 
 	GLINK_PKT_INFO("begin to %s buffer_size %zu\n", gpdev->ch_name, count);
+	if (count > INT_MAX)
+		return -EMSGSIZE;
 	kbuf = vmemdup_user(buf, count);
 	if (IS_ERR(kbuf))
 		return PTR_ERR(kbuf);
@@ -743,266 +750,231 @@ static int glink_pkt_tiocmset(struct glink_pkt_device *gpdev, unsigned int cmd,
 	return qcom_glink_set_signals(gpdev->rpdev->ept, set, clear);
 }
 
+/*
+ * Keep the ZC ioctl layout, but map only private, zero-filled snapshots.
+ * A GLINK intent can be reused as soon as RX_DONE is sent, including on
+ * remote restart. Never give its pages to a VMA that can outlive the link.
+ *
+ * Slots are sparse and charged to the reader. They live until the last VMA
+ * reference goes away. gpdev->lock serializes reservations and completions.
+ */
+struct glink_pkt_slot {
+	struct page *page;
+	unsigned long span;
+};
+
+struct glink_pkt_window {
+	struct kref refs;
+	struct xarray slots;
+	u64 generation;
+};
+
+static void glink_pkt_window_free(struct kref *ref)
+{
+	struct glink_pkt_window *win = container_of(ref, struct glink_pkt_window, refs);
+	struct glink_pkt_slot *slot;
+	unsigned long i;
+
+	xa_for_each(&win->slots, i, slot) {
+		__free_page(slot->page);
+		kfree(slot);
+	}
+	xa_destroy(&win->slots);
+	kfree(win);
+}
+
+static void glink_pkt_vma_open(struct vm_area_struct *vma)
+{
+	struct glink_pkt_window *win = vma->vm_private_data;
+
+	kref_get(&win->refs);
+}
+
+static void glink_pkt_vma_close(struct vm_area_struct *vma)
+{
+	struct glink_pkt_window *win = vma->vm_private_data;
+
+	kref_put(&win->refs, glink_pkt_window_free);
+}
+
+static vm_fault_t glink_pkt_fault(struct vm_fault *vmf)
+{
+	struct glink_pkt_window *win = vmf->vma->vm_private_data;
+	struct glink_pkt_slot *slot = xa_load(&win->slots, vmf->pgoff);
+
+	if (!slot)
+		return VM_FAULT_SIGBUS;
+	get_page(slot->page);
+	vmf->page = slot->page;
+	return 0;
+}
+
 static const struct vm_operations_struct glink_pkt_vm_ops = {
+	.open = glink_pkt_vma_open,
+	.close = glink_pkt_vma_close,
+	.fault = glink_pkt_fault,
 };
 
 static int glink_pkt_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	struct glink_pkt_window *win;
+
 	if (vma->vm_flags & (VM_WRITE | VM_EXEC))
 		return -EPERM;
+	if (vma->vm_pgoff)
+		return -EINVAL;
 
+	win = kzalloc(sizeof(*win), GFP_KERNEL_ACCOUNT);
+	if (!win)
+		return -ENOMEM;
+	xa_init(&win->slots);
+	kref_init(&win->refs);
 	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
-
-	/* Instruct vm_insert_page() to not mmap_read_lock(mm) */
-	vm_flags_set(vma, VM_MIXEDMAP);
-
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTCOPY | VM_DONTDUMP);
+	vma->vm_private_data = win;
 	vma->vm_ops = &glink_pkt_vm_ops;
 	return 0;
 }
 
-static int glink_pkt_zerocopy_done(struct glink_pkt_device *gpdev,
-				   struct glink_pkt_zerocopy_receive *zc)
+static void glink_pkt_slot_reset(struct glink_pkt_slot *slot)
 {
-	unsigned long address = (unsigned long)zc->address;
-	struct glink_pkt_zerocopy_cb *cb = NULL;
-	struct vm_area_struct *vma;
-	struct sk_buff *skb;
-	unsigned long flags;
+	clear_highpage(slot->page);
+	slot->span = 0;
+}
 
-	if (!PAGE_ALIGNED(address) || address != zc->address)
-		return -EINVAL;
+static int glink_pkt_snapshot(struct glink_pkt_window *win, unsigned long first,
+			      unsigned long capacity, const void *data, size_t len)
+{
+	unsigned long i, pages = DIV_ROUND_UP(len, PAGE_SIZE);
+	struct glink_pkt_slot *slot;
+	int ret;
 
-	if (!gpdev->rx_done)
+	if (!len)
 		return -EINVAL;
+	if (pages > capacity || first > ULONG_MAX - (pages - 1))
+		return -ENOSPC;
 
-	mmap_read_lock(current->mm);
-	vma = vma_lookup(current->mm, address);
-	if (!vma || vma->vm_ops != &glink_pkt_vm_ops) {
-		mmap_read_unlock(current->mm);
-		return -EINVAL;
+	/* Validate the entire interval before exposing a partial packet. */
+	for (i = 0; i < pages; i++) {
+		slot = xa_load(&win->slots, first + i);
+		if (slot) {
+			if (slot->span)
+				return -EBUSY;
+			continue;
+		}
+
+		slot = kzalloc(sizeof(*slot), GFP_KERNEL_ACCOUNT);
+		if (!slot)
+			return -ENOMEM;
+		slot->page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+		if (!slot->page) {
+			kfree(slot);
+			return -ENOMEM;
+		}
+		ret = xa_insert(&win->slots, first + i, slot, GFP_KERNEL_ACCOUNT);
+		if (ret) {
+			__free_page(slot->page);
+			kfree(slot);
+			return ret;
+		}
 	}
 
-	spin_lock_irqsave(&gpdev->queue_lock, flags);
-	skb = skb_peek(&gpdev->pending);
-	if (skb) {
-		do {
-			cb = (struct glink_pkt_zerocopy_cb *)skb->cb;
-			if (address == cb->address) {
-				skb_unlink(skb, &gpdev->pending);
-				break;
-			}
-		} while ((skb = skb_peek_next(skb, &gpdev->pending)));
+	for (i = 0; i < pages; i++) {
+		size_t n = min_t(size_t, len, PAGE_SIZE);
+
+		slot = xa_load(&win->slots, first + i);
+		slot->span = i ? ULONG_MAX : pages;
+		memcpy(page_address(slot->page), data, n);
+		flush_dcache_page(slot->page);
+		data += n;
+		len -= n;
 	}
-	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-
-	if (cb && cb->address == address)
-		zap_vma_ptes(vma, address, cb->length);
-	mmap_read_unlock(current->mm);
-	if (!skb)
-		return -EINVAL;
-
-	if (cb->trailing_page)
-		free_page(cb->trailing_page);
-	if (cb->leading_page)
-		free_page(cb->leading_page);
-	glink_pkt_kfree_skb(gpdev, skb);
-
 	return 0;
 }
 
-static struct page *glink_pkt_vaddr_to_page(void *cpu_addr)
+static int glink_pkt_snapshot_done(struct glink_pkt_window *win, unsigned long first)
 {
-	if (is_vmalloc_addr(cpu_addr))
-		return vmalloc_to_page(cpu_addr);
-	return virt_to_page(cpu_addr);
+	struct glink_pkt_slot *slot = xa_load(&win->slots, first);
+	unsigned long i, pages;
+
+	if (!slot || !slot->span || slot->span == ULONG_MAX)
+		return -EINVAL;
+	pages = slot->span;
+	for (i = 0; i < pages; i++)
+		glink_pkt_slot_reset(xa_load(&win->slots, first + i));
+	return 0;
 }
 
-static int glink_pkt_zerocopy_receive(struct glink_pkt_device *gpdev,
-				      struct glink_pkt_zerocopy_receive *zc)
+static int glink_pkt_mapped_rx(struct file *file, unsigned int cmd,
+				struct glink_pkt_zerocopy_receive __user *arg)
 {
-	unsigned long address = (unsigned long)zc->address;
-	struct glink_pkt_zerocopy_cb *cb;
-	unsigned long trailing_page = 0;
-	unsigned long leading_page = 0;
-	unsigned long data_address;
+	struct glink_pkt_device *gpdev = file->private_data;
+	struct glink_pkt_zerocopy_receive zc;
+	struct glink_pkt_window *win;
+	struct glink_pkt_slot *slot;
 	struct vm_area_struct *vma;
-	unsigned int pages_to_map;
-	u32 total_bytes_to_map;
+	unsigned long address, first, capacity, i, flags;
 	struct sk_buff *skb;
-	unsigned long flags;
-	u32 data_len;
-	u32 vma_len;
-	int rc;
+	int ret;
 
-	if (!PAGE_ALIGNED(address) || address != zc->address)
-		return -EINVAL;
-
+	lockdep_assert_held(&gpdev->lock);
 	if (!gpdev->rx_done)
 		return -EINVAL;
-
-	zc->offset = 0;
-	zc->length = 0;
-
-	/* Check if address is being used in any of the pending mappings */
-	spin_lock_irqsave(&gpdev->queue_lock, flags);
-	skb = skb_peek(&gpdev->pending);
-	if (skb) {
-		do {
-			cb = (struct glink_pkt_zerocopy_cb *)skb->cb;
-
-			if (address >= cb->address && address <= (cb->address + cb->length)) {
-				spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-				return -EINVAL;
-			}
-		} while ((skb = skb_peek_next(skb, &gpdev->pending)));
-	}
-	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
+	if (copy_from_user(&zc, arg, sizeof(zc)))
+		return -EFAULT;
+	address = zc.address;
+	if (!PAGE_ALIGNED(address) || address != zc.address)
+		return -EINVAL;
 
 	mmap_read_lock(current->mm);
 	vma = vma_lookup(current->mm, address);
-	if (!vma || vma->vm_ops != &glink_pkt_vm_ops) {
-		rc = -EINVAL;
-		goto error_out;
+	if (!vma || vma->vm_ops != &glink_pkt_vm_ops || vma->vm_file != file) {
+		mmap_read_unlock(current->mm);
+		return -EINVAL;
 	}
-	vma_len = vma->vm_end - address;
+	win = vma->vm_private_data;
+	first = vma->vm_pgoff + ((address - vma->vm_start) >> PAGE_SHIFT);
+	capacity = (vma->vm_end - address) >> PAGE_SHIFT;
+	/* No mmap lock across allocation, user copy, or transport calls. */
+	kref_get(&win->refs);
+	mmap_read_unlock(current->mm);
+
+	if (win->generation != gpdev->generation) {
+		xa_for_each(&win->slots, i, slot)
+			glink_pkt_slot_reset(slot);
+		win->generation = gpdev->generation;
+	}
+	if (cmd == GLINK_PKT_IOCTL_ZC_DONE) {
+		ret = glink_pkt_snapshot_done(win, first);
+		goto out;
+	}
 
 	spin_lock_irqsave(&gpdev->queue_lock, flags);
 	skb = skb_dequeue(&gpdev->queue);
 	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
 	if (!skb) {
-		rc = -EIO;
-		goto error_out;
-	}
-	data_address = (unsigned long)skb->data;
-	data_len = skb->len;
-
-	/* Pass sanity checks, start actual mapping procedure */
-	total_bytes_to_map = data_len;
-
-	/*
-	 * If the skb data is not page aligned, then a blank page needs to be
-	 * allocated, zeroed out and the data copied to prevent information
-	 * leaks
-	 */
-	if (!PAGE_ALIGNED(data_address)) {
-		u32 copy_size;
-		u32 offset;
-		void *buf;
-
-		leading_page = get_zeroed_page(GFP_KERNEL);
-		if (!leading_page) {
-			rc = -ENOMEM;
-			goto skb_repush;
-		}
-
-		offset = data_address - ALIGN_DOWN(data_address, PAGE_SIZE);
-		copy_size = PAGE_SIZE - offset;
-		buf = (void *)leading_page;
-
-		memcpy(buf + offset, (void *)data_address, copy_size);
-		total_bytes_to_map = total_bytes_to_map - copy_size + PAGE_SIZE;
-
-		zc->offset = offset;
+		ret = -EIO;
+		goto out;
 	}
 
-	/*
-	 * If the data does not end of the page boundary, then we need to copy
-	 * the trailing data into a zeroed out page, similar to the first page
-	 */
-	if (!PAGE_ALIGNED(data_address + data_len)) {
-		u32 copy_size;
-		void *dst;
-		unsigned long end;
-
-		trailing_page = get_zeroed_page(GFP_KERNEL);
-		if (!trailing_page) {
-			rc = -ENOMEM;
-			goto free_leading;
-		}
-
-		end = data_address + data_len;
-		copy_size = end - ALIGN_DOWN(end, PAGE_SIZE);
-		dst = (void *)trailing_page;
-
-		memcpy(dst, (void *)ALIGN_DOWN(end, PAGE_SIZE), copy_size);
-		total_bytes_to_map = total_bytes_to_map - copy_size + PAGE_SIZE;
+	zc.offset = 0;
+	zc.length = GLINK_PKT_RX(skb)->len;
+	ret = glink_pkt_snapshot(win, first, capacity, GLINK_PKT_RX(skb)->data, zc.length);
+	if (!ret && copy_to_user(arg, &zc, sizeof(zc))) {
+		glink_pkt_snapshot_done(win, first);
+		ret = -EFAULT;
 	}
-
-	if (vma_len < total_bytes_to_map) {
-		rc = -ENOSPC;
-		goto free_trailing;
+	if (ret) {
+		spin_lock_irqsave(&gpdev->queue_lock, flags);
+		skb_queue_head(&gpdev->queue, skb);
+		spin_unlock_irqrestore(&gpdev->queue_lock, flags);
+		wake_up_interruptible(&gpdev->readq);
+	} else {
+		glink_pkt_kfree_skb(gpdev, skb);
 	}
-	if (!PAGE_ALIGNED(total_bytes_to_map)) {
-		rc = -EINVAL;
-		goto free_trailing;
-	}
-	zap_vma_ptes(vma, address, total_bytes_to_map);
-
-	pages_to_map = total_bytes_to_map / PAGE_SIZE;
-
-	if (leading_page)
-		pages_to_map--;
-	if (trailing_page)
-		pages_to_map--;
-
-	if (leading_page) {
-		rc = vm_insert_page(vma, address, virt_to_page(leading_page));
-		if (rc)
-			goto zap_pages;
-
-		address += PAGE_SIZE;
-	}
-
-	data_address = ALIGN(data_address, PAGE_SIZE);
-	while (pages_to_map) {
-		struct page *page;
-
-		page = glink_pkt_vaddr_to_page((void *)data_address);
-		prefetchw(page);
-		rc = vm_insert_page(vma, address, page);
-		if (rc)
-			goto zap_pages;
-
-		address += PAGE_SIZE;
-		data_address += PAGE_SIZE;
-		pages_to_map--;
-	}
-	if (trailing_page) {
-		rc = vm_insert_page(vma, address, virt_to_page(trailing_page));
-		if (rc)
-			goto zap_pages;
-
-		address += PAGE_SIZE;
-	}
-	zc->length = data_len;
-
-	spin_lock_irqsave(&gpdev->queue_lock, flags);
-	cb = (struct glink_pkt_zerocopy_cb *)skb->cb;
-	cb->leading_page = leading_page;
-	cb->trailing_page = trailing_page;
-	cb->address = zc->address;
-	cb->length = total_bytes_to_map;
-	skb_queue_tail(&gpdev->pending, skb);
-	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-	mmap_read_unlock(current->mm);
-
-	return 0;
-
-zap_pages:
-	zap_vma_ptes(vma, zc->address, total_bytes_to_map);
-free_trailing:
-	if (trailing_page)
-		free_page(trailing_page);
-free_leading:
-	if (leading_page)
-		free_page(leading_page);
-skb_repush:
-	spin_lock_irqsave(&gpdev->queue_lock, flags);
-	skb_queue_head(&gpdev->queue, skb);
-	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-error_out:
-	mmap_read_unlock(current->mm);
-	return rc;
+out:
+	kref_put(&win->refs, glink_pkt_window_free);
+	return ret;
 }
 
 /**
@@ -1018,7 +990,6 @@ error_out:
 static long glink_pkt_ioctl(struct file *file, unsigned int cmd,
 			    unsigned long arg)
 {
-	struct glink_pkt_zerocopy_receive zc;
 	struct glink_pkt_device *gpdev;
 	unsigned long flags;
 	int ret;
@@ -1063,21 +1034,8 @@ static long glink_pkt_ioctl(struct file *file, unsigned int cmd,
 		ret = 0;
 		break;
 	case GLINK_PKT_IOCTL_ZC_RECV:
-		if (copy_from_user(&zc, (void __user *)arg, sizeof(zc))) {
-			ret = -EFAULT;
-			break;
-		}
-		ret = glink_pkt_zerocopy_receive(gpdev, &zc);
-
-		if (copy_to_user((void __user *)arg, &zc, sizeof(zc)))
-			ret = -EFAULT;
-		break;
 	case GLINK_PKT_IOCTL_ZC_DONE:
-		if (copy_from_user(&zc, (void __user *)arg, sizeof(zc))) {
-			ret = -EFAULT;
-			break;
-		}
-		ret = glink_pkt_zerocopy_done(gpdev, &zc);
+		ret = glink_pkt_mapped_rx(file, cmd, (void __user *)arg);
 		break;
 	default:
 		GLINK_PKT_ERR("unrecognized ioctl command 0x%x\n", cmd);
@@ -1256,7 +1214,6 @@ static int glink_pkt_create_device(struct device *parent,
 	gpdev->rdata_len = 0;
 
 	skb_queue_head_init(&gpdev->queue);
-	skb_queue_head_init(&gpdev->pending);
 	init_waitqueue_head(&gpdev->readq);
 
 	gpdev->node = of_node_get(np);
@@ -1377,6 +1334,7 @@ static const struct of_device_id glink_pkt_match_table[] = {
 	{ .compatible = "qcom,glinkpkt" },
 	{},
 };
+MODULE_DEVICE_TABLE(of, glink_pkt_match_table);
 
 static struct platform_driver glink_pkt_driver = {
 	.probe = glink_pkt_probe,
@@ -1402,9 +1360,18 @@ static int __init glink_pkt_init(void)
 	return ret;
 }
 
-/* The native transport retains signals_cb and has no unregister operation.
- * Keep callback text resident even after the last channel closes.
- */
+static void __exit glink_pkt_exit(void)
+{
+	/* Platform teardown unregisters every RPMSG driver first. Native
+	 * endpoint destruction synchronizes both RX and signal callbacks.
+	 */
+	platform_driver_unregister(&glink_pkt_driver);
+	ida_destroy(&glink_pkt_minor_ida);
+	if (glink_pkt_ilctxt)
+		ipc_log_context_destroy(glink_pkt_ilctxt);
+}
+
 module_init(glink_pkt_init);
+module_exit(glink_pkt_exit);
 MODULE_DESCRIPTION("MSM G-Link Packet Port");
 MODULE_LICENSE("GPL");

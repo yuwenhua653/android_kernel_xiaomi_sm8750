@@ -188,7 +188,7 @@ enum glink_channel_state {
  * @ept:	rpmsg endpoint this channel is associated with
  * @glink:	qcom_glink context handle
  * @refcount:	refcount for the channel object
- * @recv_lock:	guard for @ept.cb
+ * @recv_lock:	guard for @ept.cb and @signals_cb
  * @state_lock:	guard for glink channel state
  * @name:	unique channel name/identifier
  * @lcid:	channel id, in local space
@@ -1689,6 +1689,7 @@ static int qcom_glink_handle_signals(struct qcom_glink *glink,
 				     unsigned int rcid, unsigned int signals)
 {
 	struct glink_channel *channel;
+	unsigned long flags;
 	u32 old;
 
 	qcom_glink_rx_advance(glink, ALIGN(sizeof(struct glink_msg), 8));
@@ -1698,8 +1699,6 @@ static int qcom_glink_handle_signals(struct qcom_glink *glink,
 		dev_err(glink->dev, "signal for non-existing channel\n");
 		return -EINVAL;
 	}
-
-	old = channel->remote_signals;
 
 	/* convert signals from NATIVE to TIOCM */
 	if (signals & NATIVE_DTR_SIG)
@@ -1712,12 +1711,18 @@ static int qcom_glink_handle_signals(struct qcom_glink *glink,
 		signals |= TIOCM_RI;
 	signals &= 0x0fff;
 
-	channel->remote_signals = signals;
+	/* Signal callbacks run in the same atomic context as RX. Serialize
+	 * the entire invocation with endpoint teardown and reuse.
+	 */
+	spin_lock_irqsave(&channel->recv_lock, flags);
+	old = channel->remote_signals;
+	WRITE_ONCE(channel->remote_signals, signals);
 
 	CH_INFO(channel, "old:%d new:%d\n", old, channel->remote_signals);
 	if (channel->signals_cb)
 		channel->signals_cb(channel->ept.rpdev, channel->ept.priv,
 				    old, channel->remote_signals);
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
 	qcom_glink_channel_ref_put(channel);
 	return 0;
@@ -1956,10 +1961,12 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 	CH_INFO(channel, "Initializing ept\n");
 
 	ept = &channel->ept;
+	spin_lock_irqsave(&channel->recv_lock, flags);
 	ept->rpdev = rpdev;
 	ept->cb = cb;
 	ept->priv = priv;
 	ept->ops = &glink_endpoint_ops;
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
 	CH_INFO(channel, "Initialized ept\n");
 
 	return ept;
@@ -2057,6 +2064,7 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
 		spin_unlock_irqrestore(&channel->recv_lock, flags);
 		return;
 	}
+	channel->signals_cb = NULL;
 	channel->ept.cb = NULL;
 	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
@@ -2255,7 +2263,7 @@ int qcom_glink_get_signals(struct rpmsg_endpoint *ept)
 
 	channel = to_glink_channel(ept);
 
-	return channel->remote_signals;
+	return READ_ONCE(channel->remote_signals);
 }
 EXPORT_SYMBOL_GPL(qcom_glink_get_signals);
 
@@ -2299,14 +2307,21 @@ int qcom_glink_register_signals_cb(struct rpmsg_endpoint *ept,
 				   int (*cb)(struct rpmsg_device *, void *, u32, u32))
 {
 	struct glink_channel *channel;
+	unsigned long flags;
+	int ret = 0;
 
 	if (!ept || !cb)
 		return -EINVAL;
 
 	channel = to_glink_channel(ept);
-	channel->signals_cb = cb;
+	spin_lock_irqsave(&channel->recv_lock, flags);
+	if (!channel->ept.cb)
+		ret = -ENODEV;
+	else
+		channel->signals_cb = cb;
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_glink_register_signals_cb);
 

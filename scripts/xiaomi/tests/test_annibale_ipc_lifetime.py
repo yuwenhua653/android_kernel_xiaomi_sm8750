@@ -18,7 +18,19 @@ def driver(name):
 class AnnibaleIPCLifetime(unittest.TestCase):
     def test_sleepstate_bridge_and_packet_ports(self):
         packet = re.sub(r'/\*.*?\*/', '', driver('rpmsg/glink_pkt.c'), flags=re.S)
-        self.assertNotIn('module_exit(', packet)
+        self.assertIn('module_exit(glink_pkt_exit);', packet)
+        teardown = extract(packet, 'glink_pkt_exit')
+        self.assertLess(teardown.index('platform_driver_unregister('),
+                        teardown.index('ida_destroy('))
+        self.assertLess(teardown.index('platform_driver_unregister('),
+                        teardown.index('ipc_log_context_destroy('))
+        native = driver('rpmsg/qcom_glink_native.c')
+        for name, operation in [('qcom_glink_handle_signals', 'channel->signals_cb('),
+                                ('qcom_glink_register_signals_cb', 'channel->signals_cb = cb;'),
+                                ('qcom_glink_destroy_ept', 'channel->signals_cb = NULL;')]:
+            body = extract(native, name)
+            self.assertLess(body.index('spin_lock_irqsave(&channel->recv_lock'), body.index(operation))
+            self.assertLess(body.index(operation), body.rindex('spin_unlock_irqrestore(&channel->recv_lock'))
         self.assertIn('.suppress_bind_attrs = true', packet)
         self.assertIn('hash_del_rcu(&gpdev->endpoint);', packet)
         self.assertLess(packet.index('hash_del_rcu('), packet.index('synchronize_rcu();'))
