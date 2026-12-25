@@ -17,6 +17,7 @@
 #include <linux/export.h>
 #include <linux/slab.h>
 #include <linux/cgroup.h>
+#include <linux/cgroup_freezer_guard.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/freezer.h>
@@ -479,3 +480,33 @@ struct cgroup_subsys freezer_cgrp_subsys = {
 	.legacy_cftypes	= files,
 };
 EXPORT_SYMBOL_GPL(freezer_cgrp_subsys);
+
+/*
+ * Serialize with cgroup_migrate_execute() without exporting the global
+ * cgroup mutex to modules. Never displace a controller's existing policy.
+ */
+int freezer_register_attach_guard(freezer_attach_guard_t guard)
+{
+	int ret = 0;
+
+	if (!guard)
+		return -EINVAL;
+	cgroup_lock();
+	if (freezer_cgrp_subsys.can_attach || freezer_cgrp_subsys.cancel_attach)
+		ret = -EBUSY;
+	else
+		freezer_cgrp_subsys.can_attach = guard;
+	cgroup_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(freezer_register_attach_guard);
+
+void freezer_unregister_attach_guard(freezer_attach_guard_t guard)
+{
+	/* Taking the same lock also drains any invocation in progress. */
+	cgroup_lock();
+	if (freezer_cgrp_subsys.can_attach == guard)
+		freezer_cgrp_subsys.can_attach = NULL;
+	cgroup_unlock();
+}
+EXPORT_SYMBOL_GPL(freezer_unregister_attach_guard);
