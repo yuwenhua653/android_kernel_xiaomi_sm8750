@@ -35,14 +35,18 @@ struct qmi_cooling_device {
 struct qmi_tmd_instance {
 	struct device			*dev;
 	struct qmi_handle		handle;
+	bool				handle_live;
+	bool				stopping;
 	struct mutex			mutex;
 	uint32_t			inst_id;
 	struct list_head		tmd_cdev_list;
 	struct work_struct		svc_arrive_work;
 };
 
-static struct qmi_tmd_instance *tmd_instances;
-static int tmd_inst_cnt;
+struct qmi_tmd_data {
+	int				count;
+	struct qmi_tmd_instance		instances[];
+};
 
 static char  device_clients[][QMI_TMD_MITIGATION_DEV_ID_LENGTH_MAX_V01] = {
 	{"pa"},
@@ -163,6 +167,10 @@ static int qmi_tmd_send_state_request(struct qmi_cooling_device *qmi_cdev,
 	req.mitigation_level = state;
 
 	mutex_lock(&tmd->mutex);
+	if (tmd->stopping) {
+		ret = -ESHUTDOWN;
+		goto qmi_send_exit;
+	}
 
 	ret = qmi_txn_init(&tmd->handle, &txn,
 		tmd_set_mitigation_level_resp_msg_v01_ei, &tmd_resp);
@@ -219,7 +227,7 @@ static int qmi_set_cur_state(struct thermal_cooling_device *cdev,
 		return 0;
 
 	/* save it and return if server exit */
-	if (!qmi_cdev->connection_active) {
+	if (!READ_ONCE(qmi_cdev->connection_active)) {
 		qmi_cdev->mtgn_state = state;
 		pr_debug("Pending request:%ld for %s\n", state,
 				qmi_cdev->cdev_name);
@@ -242,16 +250,19 @@ static struct thermal_cooling_device_ops qmi_device_ops = {
 
 static int qmi_register_cooling_device(struct qmi_cooling_device *qmi_cdev)
 {
-	qmi_cdev->cdev = thermal_of_cooling_device_register(
+	struct thermal_cooling_device *cdev;
+
+	cdev = thermal_of_cooling_device_register(
 					qmi_cdev->np,
 					qmi_cdev->cdev_name,
 					qmi_cdev,
 					&qmi_device_ops);
-	if (IS_ERR(qmi_cdev->cdev)) {
+	if (IS_ERR(cdev)) {
 		pr_err("Cooling register failed for %s, ret:%ld\n",
-			qmi_cdev->cdev_name, PTR_ERR(qmi_cdev->cdev));
-		return PTR_ERR(qmi_cdev->cdev);
+			qmi_cdev->cdev_name, PTR_ERR(cdev));
+		return PTR_ERR(cdev);
 	}
+	qmi_cdev->cdev = cdev;
 	pr_debug("Cooling register success for %s\n", qmi_cdev->cdev_name);
 
 	return 0;
@@ -271,6 +282,10 @@ static int verify_devices_and_register(struct qmi_tmd_instance *tmd)
 		return -ENOMEM;
 
 	mutex_lock(&tmd->mutex);
+	if (tmd->stopping) {
+		ret = -ESHUTDOWN;
+		goto reg_exit;
+	}
 	ret = qmi_txn_init(&tmd->handle, &txn,
 		tmd_get_mitigation_device_list_resp_msg_v01_ei, tmd_resp);
 	if (ret < 0) {
@@ -316,7 +331,7 @@ static int verify_devices_and_register(struct qmi_tmd_instance *tmd)
 				QMI_TMD_MITIGATION_DEV_ID_LENGTH_MAX_V01)))
 				continue;
 
-			qmi_cdev->connection_active = true;
+			WRITE_ONCE(qmi_cdev->connection_active, true);
 			qmi_cdev->max_level = device->max_mitigation_level;
 			/*
 			 * It is better to set current state
@@ -344,7 +359,7 @@ static int verify_devices_and_register(struct qmi_tmd_instance *tmd)
 				QMI_TMD_MITIGATION_DEV_ID_LENGTH_MAX_V01)))
 				continue;
 
-			qmi_cdev->connection_active = true;
+			WRITE_ONCE(qmi_cdev->connection_active, true);
 			qmi_cdev->max_level = device->max_mitigation_level;
 			/*
 			 * It is better to set current state
@@ -377,21 +392,6 @@ static void qmi_tmd_svc_arrive(struct work_struct *work)
 	verify_devices_and_register(tmd);
 }
 
-static void thermal_qmi_net_reset(struct qmi_handle *qmi)
-{
-	struct qmi_tmd_instance *tmd = container_of(qmi,
-						struct qmi_tmd_instance,
-						handle);
-	struct qmi_cooling_device *qmi_cdev = NULL;
-
-	list_for_each_entry(qmi_cdev, &tmd->tmd_cdev_list,
-					qmi_node) {
-		if (qmi_cdev->connection_active)
-			qmi_tmd_send_state_request(qmi_cdev,
-							qmi_cdev->mtgn_state);
-	}
-}
-
 static void thermal_qmi_del_server(struct qmi_handle *qmi,
 				    struct qmi_service *service)
 {
@@ -401,7 +401,7 @@ static void thermal_qmi_del_server(struct qmi_handle *qmi,
 	struct qmi_cooling_device *qmi_cdev = NULL;
 
 	list_for_each_entry(qmi_cdev, &tmd->tmd_cdev_list, qmi_node)
-		qmi_cdev->connection_active = false;
+		WRITE_ONCE(qmi_cdev->connection_active, false);
 }
 
 static int thermal_qmi_new_server(struct qmi_handle *qmi,
@@ -411,46 +411,60 @@ static int thermal_qmi_new_server(struct qmi_handle *qmi,
 						struct qmi_tmd_instance,
 						handle);
 	struct sockaddr_qrtr sq = {AF_QIPCRTR, service->node, service->port};
+	int ret = -ESHUTDOWN;
 
 	mutex_lock(&tmd->mutex);
-	kernel_connect(qmi->sock, (struct sockaddr *)&sq, sizeof(sq), 0);
+	if (!tmd->stopping) {
+		ret = kernel_connect(qmi->sock, (struct sockaddr *)&sq, sizeof(sq), 0);
+		if (!ret)
+			queue_work(system_highpri_wq, &tmd->svc_arrive_work);
+	}
 	mutex_unlock(&tmd->mutex);
-	queue_work(system_highpri_wq, &tmd->svc_arrive_work);
 
-	return 0;
+	return ret;
 }
 
-static struct qmi_ops thermal_qmi_event_ops = {
+static const struct qmi_ops thermal_qmi_event_ops = {
 	.new_server = thermal_qmi_new_server,
 	.del_server = thermal_qmi_del_server,
-	.net_reset = thermal_qmi_net_reset,
 };
 
-static void qmi_tmd_cleanup(void)
+static void qmi_tmd_cleanup(struct qmi_tmd_data *data)
 {
-	int idx = 0;
-	struct qmi_tmd_instance *tmd = tmd_instances;
-	struct qmi_cooling_device *qmi_cdev, *c_next;
+	struct qmi_cooling_device *qmi_cdev;
+	int idx;
 
-	for (; idx < tmd_inst_cnt; idx++) {
-		mutex_lock(&tmd[idx].mutex);
-		list_for_each_entry_safe(qmi_cdev, c_next,
-				&tmd[idx].tmd_cdev_list, qmi_node) {
-			qmi_cdev->connection_active = false;
+	for (idx = 0; idx < data->count; idx++) {
+		struct qmi_tmd_instance *tmd = &data->instances[idx];
+
+		if (!tmd->handle_live)
+			continue;
+
+		/* Block new requests and service work before draining callbacks. */
+		mutex_lock(&tmd->mutex);
+		tmd->stopping = true;
+		mutex_unlock(&tmd->mutex);
+
+		cancel_work_sync(&tmd->svc_arrive_work);
+		/* Release waits for new_server and may call del_server. */
+		qmi_handle_release(&tmd->handle);
+		tmd->handle_live = false;
+
+		list_for_each_entry(qmi_cdev, &tmd->tmd_cdev_list, qmi_node) {
 			if (qmi_cdev->cdev)
-				thermal_cooling_device_unregister(
-					qmi_cdev->cdev);
-
-			list_del(&qmi_cdev->qmi_node);
+				thermal_cooling_device_unregister(qmi_cdev->cdev);
 		}
-		qmi_handle_release(&tmd[idx].handle);
-
-		mutex_unlock(&tmd[idx].mutex);
 	}
 }
 
-static int of_get_qmi_tmd_platform_data(struct device *dev)
+static void qmi_tmd_put_node(void *node)
 {
+	of_node_put(node);
+}
+
+static int of_get_qmi_tmd_platform_data(struct device *dev, struct qmi_tmd_data **out)
+{
+	struct qmi_tmd_data *data;
 	int ret = 0, idx = 0, i = 0, subsys_cnt = 0;
 	struct device_node *np = dev->of_node;
 	struct device_node *subsys_np = NULL, *cdev_np = NULL;
@@ -463,9 +477,10 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 		return -EFAULT;
 	}
 
-	tmd = devm_kcalloc(dev, subsys_cnt, sizeof(*tmd), GFP_KERNEL);
-	if (!tmd)
+	data = devm_kzalloc(dev, struct_size(data, instances, subsys_cnt), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
+	tmd = data->instances;
 
 	for_each_available_child_of_node(np, subsys_np) {
 		if (idx >= subsys_cnt) {
@@ -507,7 +522,7 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 			} else {
 				dev_err(dev, "Fail to parse dev name for %s\n",
 					cdev_np->name);
-				break;
+				continue;
 			}
 			/* Check for supported qmi dev*/
 			for (i = 0; i < ARRAY_SIZE(device_clients); i++) {
@@ -519,25 +534,26 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
 			if (i >= ARRAY_SIZE(device_clients)) {
 				dev_err(dev, "Not supported dev name for %s\n",
 					cdev_np->name);
-				break;
+				continue;
 			}
 			qmi_cdev->tmd = &tmd[idx];
-			qmi_cdev->np = cdev_np;
+			qmi_cdev->np = of_node_get(cdev_np);
+			ret = devm_add_action_or_reset(dev, qmi_tmd_put_node, qmi_cdev->np);
+			if (ret)
+				goto data_error;
 			qmi_cdev->mtgn_state = 0;
 			list_add(&qmi_cdev->qmi_node, &tmd[idx].tmd_cdev_list);
 		}
 		idx++;
 	}
-	of_node_put(np);
-	tmd_instances = tmd;
-	tmd_inst_cnt = subsys_cnt;
+	data->count = idx;
+	*out = data;
 
 	return 0;
 data_error:
 	of_node_put(cdev_np);
 data_subsys_error:
 	of_node_put(subsys_np);
-	of_node_put(np);
 
 	return ret;
 }
@@ -545,19 +561,17 @@ data_subsys_error:
 static int qmi_device_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	int ret = 0, idx = 0;
+	struct qmi_tmd_data *data;
+	int ret, idx;
 
-	ret = of_get_qmi_tmd_platform_data(dev);
+	ret = of_get_qmi_tmd_platform_data(dev, &data);
 	if (ret)
-		goto probe_err;
+		return ret;
+	if (!data->count)
+		return -ENODEV;
 
-	if (!tmd_instances || !tmd_inst_cnt) {
-		dev_err(dev, "Empty tmd instances\n");
-		return -EINVAL;
-	}
-
-	for (; idx < tmd_inst_cnt; idx++) {
-		struct qmi_tmd_instance *tmd = &tmd_instances[idx];
+	for (idx = 0; idx < data->count; idx++) {
+		struct qmi_tmd_instance *tmd = &data->instances[idx];
 
 		if (list_empty(&tmd->tmd_cdev_list))
 			continue;
@@ -568,9 +582,9 @@ static int qmi_device_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			dev_err(dev, "QMI[0x%x] handle init failed. err:%d\n",
 					tmd->inst_id, ret);
-			tmd_inst_cnt = idx;
 			goto probe_err;
 		}
+		tmd->handle_live = true;
 		ret = qmi_add_lookup(&tmd->handle, TMD_SERVICE_ID_V01,
 					TMD_SERVICE_VERS_V01,
 					tmd->inst_id);
@@ -581,16 +595,17 @@ static int qmi_device_probe(struct platform_device *pdev)
 		}
 	}
 
+	platform_set_drvdata(pdev, data);
 	return 0;
 
 probe_err:
-	qmi_tmd_cleanup();
+	qmi_tmd_cleanup(data);
 	return ret;
 }
 
 static int qmi_device_remove(struct platform_device *pdev)
 {
-	qmi_tmd_cleanup();
+	qmi_tmd_cleanup(platform_get_drvdata(pdev));
 
 	return 0;
 }

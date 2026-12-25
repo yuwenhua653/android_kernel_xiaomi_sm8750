@@ -15,8 +15,7 @@
 #include <trace/events/sock.h>
 #include <linux/soc/qcom/qmi.h>
 
-static struct socket *qmi_sock_create(struct qmi_handle *qmi,
-				      struct sockaddr_qrtr *sq);
+static struct socket *qmi_sock_create(struct sockaddr_qrtr *sq);
 
 /**
  * qmi_recv_new_server() - handler of NEW_SERVER control message
@@ -418,6 +417,29 @@ static void qmi_invoke_handler(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	kfree(dest);
 }
 
+static void qmi_data_ready(struct sock *sk);
+
+/* Publish callbacks only after the new socket belongs to the handle. */
+static void qmi_sock_attach(struct qmi_handle *qmi)
+{
+	struct sock *sk = qmi->sock->sk;
+
+	write_lock_bh(&sk->sk_callback_lock);
+	sk->sk_user_data = qmi;
+	sk->sk_data_ready = qmi_data_ready;
+	sk->sk_error_report = qmi_data_ready;
+	write_unlock_bh(&sk->sk_callback_lock);
+}
+
+static void qmi_sock_detach(struct socket *sock)
+{
+	struct sock *sk = sock->sk;
+
+	write_lock_bh(&sk->sk_callback_lock);
+	sk->sk_user_data = NULL;
+	write_unlock_bh(&sk->sk_callback_lock);
+}
+
 /**
  * qmi_handle_net_reset() - invoked to handle ENETRESET on a QMI handle
  * @qmi:	the QMI context
@@ -441,11 +463,12 @@ static void qmi_handle_net_reset(struct qmi_handle *qmi)
 	struct qmi_service *svc;
 	struct socket *sock;
 
-	sock = qmi_sock_create(qmi, &sq);
+	sock = qmi_sock_create(&sq);
 	if (IS_ERR(sock))
 		return;
 
 	mutex_lock(&qmi->sock_lock);
+	qmi_sock_detach(qmi->sock);
 	sock_release(qmi->sock);
 	qmi->sock = NULL;
 	mutex_unlock(&qmi->sock_lock);
@@ -458,6 +481,12 @@ static void qmi_handle_net_reset(struct qmi_handle *qmi)
 	mutex_lock(&qmi->sock_lock);
 	qmi->sock = sock;
 	qmi->sq = sq;
+	if (!qmi->wq) {
+		/* Leave the replacement socket for the release path to close. */
+		mutex_unlock(&qmi->sock_lock);
+		return;
+	}
+	qmi_sock_attach(qmi);
 	mutex_unlock(&qmi->sock_lock);
 
 	list_for_each_entry(svc, &qmi->lookups, list_node)
@@ -561,22 +590,18 @@ static void qmi_data_ready_work(struct work_struct *work)
 
 static void qmi_data_ready(struct sock *sk)
 {
-	struct qmi_handle *qmi = sk->sk_user_data;
+	struct qmi_handle *qmi;
 
 	trace_sk_data_ready(sk);
 
-	/*
-	 * This will be NULL if we receive data while being in
-	 * qmi_handle_release()
-	 */
-	if (!qmi)
-		return;
-
-	queue_work(qmi->wq, &qmi->work);
+	read_lock_bh(&sk->sk_callback_lock);
+	qmi = sk->sk_user_data;
+	if (qmi)
+		queue_work(qmi->wq, &qmi->work);
+	read_unlock_bh(&sk->sk_callback_lock);
 }
 
-static struct socket *qmi_sock_create(struct qmi_handle *qmi,
-				      struct sockaddr_qrtr *sq)
+static struct socket *qmi_sock_create(struct sockaddr_qrtr *sq)
 {
 	struct socket *sock;
 	int ret;
@@ -592,9 +617,6 @@ static struct socket *qmi_sock_create(struct qmi_handle *qmi,
 		return ERR_PTR(ret);
 	}
 
-	sock->sk->sk_user_data = qmi;
-	sock->sk->sk_data_ready = qmi_data_ready;
-	sock->sk->sk_error_report = qmi_data_ready;
 	sock->sk->sk_sndtimeo = HZ * 10;
 
 	return sock;
@@ -650,7 +672,7 @@ int qmi_handle_init(struct qmi_handle *qmi, size_t recv_buf_size,
 		goto err_free_recv_buf;
 	}
 
-	qmi->sock = qmi_sock_create(qmi, &qmi->sq);
+	qmi->sock = qmi_sock_create(&qmi->sq);
 	if (IS_ERR(qmi->sock)) {
 		if (PTR_ERR(qmi->sock) == -EAFNOSUPPORT) {
 			ret = -EPROBE_DEFER;
@@ -661,6 +683,7 @@ int qmi_handle_init(struct qmi_handle *qmi, size_t recv_buf_size,
 		goto err_destroy_wq;
 	}
 
+	qmi_sock_attach(qmi);
 	return 0;
 
 err_destroy_wq:
@@ -680,22 +703,32 @@ EXPORT_SYMBOL(qmi_handle_init);
  */
 void qmi_handle_release(struct qmi_handle *qmi)
 {
-	struct socket *sock = qmi->sock;
 	struct qmi_service *svc, *tmp;
+	struct workqueue_struct *wq;
 	struct qmi_txn *txn;
 	int txn_id;
 
-	sock->sk->sk_user_data = NULL;
+	/*
+	 * ENETRESET may replace the socket, leaving it temporarily NULL.
+	 * Stop producers before draining the worker, and prevent a reset
+	 * in progress from activating callbacks on the replacement socket.
+	 */
+	mutex_lock(&qmi->sock_lock);
+	if (qmi->sock)
+		qmi_sock_detach(qmi->sock);
+	wq = qmi->wq;
+	qmi->wq = NULL;
+	mutex_unlock(&qmi->sock_lock);
 	cancel_work_sync(&qmi->work);
 
 	qmi_recv_del_server(qmi, -1, -1);
 
 	mutex_lock(&qmi->sock_lock);
-	sock_release(sock);
+	sock_release(qmi->sock);
 	qmi->sock = NULL;
 	mutex_unlock(&qmi->sock_lock);
 
-	destroy_workqueue(qmi->wq);
+	destroy_workqueue(wq);
 
 	mutex_lock(&qmi->txn_lock);
 	idr_for_each_entry(&qmi->txns, txn, txn_id) {
