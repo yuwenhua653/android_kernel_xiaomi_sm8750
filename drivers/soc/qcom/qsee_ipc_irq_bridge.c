@@ -19,7 +19,7 @@
 #define NUM_LOG_PAGES 4
 
 #define QIIB_DBG(x...) do { \
-	if (qiib_info->log_ctx) \
+	if (qiib_info && qiib_info->log_ctx) \
 		ipc_log_string(qiib_info->log_ctx, x); \
 	else \
 		pr_debug(x); \
@@ -27,20 +27,21 @@
 
 #define QIIB_ERR(x...) do { \
 	pr_err(x); \
-	ipc_log_string(qiib_info->log_ctx, x); \
+	if (qiib_info && qiib_info->log_ctx) \
+		ipc_log_string(qiib_info->log_ctx, x); \
 	} while (0)
 
-static void qiib_cleanup(void);
-
 /**
- * qiib_dev - QSEE IPC IRQ bridge device
+ * struct qiib_dev - QSEE IPC IRQ bridge device
  * @dev_list:		qiib device list.
  * @i:			Index to this character device.
  * @dev_name:		Device node name used by the clients.
  * @cdev:		structure to the internal character device.
- * @devicep:		Pointer to the qiib class device structure.
+ * @dev:		Class device, holds the lifetime of this port.
+ * @online:		Accepts new opens while published.
+ * @irq_registered:	IRQ acquired and requires free_irq().
  * @poll_wait_queue:	poll thread wait queue.
- * @irq_num:		IRQ number usd for this device.
+ * @irq_line:		IRQ number usd for this device.
  * @irq_pending_count:	The number of IRQs pending.
  * @irq_pending_count_lock: Lock to protect @irq_pending_cont.
  * @ssr_name:		Name of the subsystem recognized by the SSR framework.
@@ -54,7 +55,9 @@ struct qiib_dev {
 
 	const char *dev_name;
 	struct cdev cdev;
-	struct device *devicep;
+	struct device dev;
+	bool online;
+	bool irq_registered;
 
 	wait_queue_head_t poll_wait_queue;
 
@@ -69,17 +72,15 @@ struct qiib_dev {
 };
 
 /**
- * qiib_driver_data - QSEE IPC IRQ bridge driver data
+ * struct qiib_driver_data - QSEE IPC IRQ bridge driver data
  * @list:		list of all nodes devices.
- * @list_lock:		lock to synchronize the @list access.
- * @nprots:		Number of device nodes.
+ * @nports:		Number of device nodes.
  * @classp:		Pointer to the device class.
  * @dev_num:		qiib device number.
  * @log_ctx:		pointer to the ipc logging context.
  */
 struct qiib_driver_data {
 	struct list_head list;
-	struct mutex list_lock;
 
 	int nports;
 	struct class *classp;
@@ -89,6 +90,7 @@ struct qiib_driver_data {
 };
 
 static struct qiib_driver_data *qiib_info;
+static DEFINE_MUTEX(qiib_probe_lock);
 
 /**
  * qiib_driver_data_init() - Initialize the QIIB driver data.
@@ -105,7 +107,6 @@ static int qiib_driver_data_init(void)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&qiib_info->list);
-	mutex_init(&qiib_info->list_lock);
 
 	qiib_info->log_ctx = ipc_log_context_create(NUM_LOG_PAGES,
 						"qsee_ipc_irq_bridge", 0);
@@ -123,7 +124,7 @@ static int qiib_driver_data_init(void)
  */
 static void qiib_driver_data_deinit(void)
 {
-	if (!qiib_info->log_ctx)
+	if (qiib_info->log_ctx)
 		ipc_log_context_destroy(qiib_info->log_ctx);
 	kfree(qiib_info);
 	qiib_info = NULL;
@@ -150,13 +151,13 @@ static int qiib_restart_notifier_cb(struct notifier_block *this,
 		QIIB_DBG("%s: %s: subsystem restart for %s\n", __func__,
 				"QCOM_SSR_BEFORE_SHUTDOWN",
 				devp->ssr_name);
-		devp->in_reset = true;
+		WRITE_ONCE(devp->in_reset, true);
 		wake_up_interruptible(&devp->poll_wait_queue);
 	} else if (code == QCOM_SSR_AFTER_POWERUP) {
 		QIIB_DBG("%s: %s: subsystem restart for %s\n", __func__,
 				"QCOM_SSR_AFTER_POWERUP",
 				devp->ssr_name);
-		devp->in_reset = false;
+		WRITE_ONCE(devp->in_reset, false);
 	}
 
 	return NOTIFY_DONE;
@@ -184,10 +185,11 @@ static __poll_t qiib_poll(struct file *file, poll_table *wait)
 		return POLLERR;
 	}
 
-	if (devp->in_reset)
-		return POLLRDHUP;
-
 	poll_wait(file, &devp->poll_wait_queue, wait);
+	if (!READ_ONCE(devp->online))
+		return POLLHUP | POLLERR;
+	if (READ_ONCE(devp->in_reset))
+		return POLLRDHUP;
 	spin_lock_irqsave(&devp->irq_pending_count_lock, flags);
 	if (devp->irq_pending_count) {
 		mask |= POLLIN;
@@ -198,7 +200,7 @@ static __poll_t qiib_poll(struct file *file, poll_table *wait)
 	}
 	spin_unlock_irqrestore(&devp->irq_pending_count_lock, flags);
 
-	if (devp->in_reset) {
+	if (READ_ONCE(devp->in_reset)) {
 		mask |= POLLRDHUP;
 		QIIB_DBG("%s set POLLRDHUP on [%s] count[%d]\n",
 					__func__, devp->dev_name,
@@ -223,12 +225,11 @@ static int qiib_open(struct inode *inode, struct file *file)
 	struct qiib_dev *devp = NULL;
 
 	devp = container_of(inode->i_cdev, struct qiib_dev, cdev);
-	if (!devp) {
-		QIIB_ERR("%s on NULL device\n", __func__);
-		return -EINVAL;
-	}
+	if (!READ_ONCE(devp->online))
+		return -ENODEV;
+	get_device(&devp->dev);
 	file->private_data = devp;
-	QIIB_DBG("%s on [%s]\n", __func__, devp->dev_name);
+	QIIB_DBG("%s on [%s]\n", __func__, dev_name(&devp->dev));
 	return 0;
 }
 
@@ -250,7 +251,8 @@ static int qiib_release(struct inode *inode, struct file *file)
 		return -EINVAL;
 	}
 
-	QIIB_DBG("%s on [%s]\n", __func__, devp->dev_name);
+	QIIB_DBG("%s on [%s]\n", __func__, dev_name(&devp->dev));
+	put_device(&devp->dev);
 	return 0;
 }
 
@@ -261,50 +263,9 @@ static const struct file_operations qiib_fops = {
 	.poll = qiib_poll,
 };
 
-/**
- * qiib_add_device() - Initialize qiib device and add cdev
- * @devp:	pointer to the qiib device.
- * @i:		index of the qiib device.
- *
- * Return:	0 for success, Standard Linux errors
- */
-static int qiib_add_device(struct qiib_dev *devp, int i)
+static void qiib_release_port(struct device *dev)
 {
-	int ret = 0;
-
-	devp->i = i;
-	init_waitqueue_head(&devp->poll_wait_queue);
-	spin_lock_init(&devp->irq_pending_count_lock);
-
-	cdev_init(&devp->cdev, &qiib_fops);
-	devp->cdev.owner = THIS_MODULE;
-
-	ret = cdev_add(&devp->cdev, qiib_info->dev_num + i, 1);
-	if (IS_ERR_VALUE((unsigned long)ret)) {
-		QIIB_ERR("%s: cdev_add() failed for dev [%s] ret:%i\n",
-			__func__, devp->dev_name, ret);
-		return ret;
-	}
-
-	devp->devicep = device_create(qiib_info->classp,
-			      NULL,
-			      (qiib_info->dev_num + i),
-			      NULL,
-			      devp->dev_name);
-
-	if (IS_ERR_OR_NULL(devp->devicep)) {
-		QIIB_ERR("%s: device_create() failed for dev [%s]\n",
-			__func__, devp->dev_name);
-		ret = -ENOMEM;
-		cdev_del(&devp->cdev);
-		return ret;
-	}
-
-	mutex_lock(&qiib_info->list_lock);
-	list_add(&devp->dev_list, &qiib_info->list);
-	mutex_unlock(&qiib_info->list_lock);
-
-	return ret;
+	kfree(container_of(dev, struct qiib_dev, dev));
 }
 
 static irqreturn_t qiib_irq_handler(int irq, void *priv)
@@ -364,20 +325,21 @@ static int qiib_init_notifs(struct device_node *node, struct qiib_dev *devp)
 	struct irq_data *irqtype_data;
 	uint32_t irqtype;
 	char *key;
-	int ret = -ENODEV;
+	int ret;
 
 	key = "interrupts";
-	devp->irq_line = irq_of_parse_and_map(node, 0);
-	if (!devp->irq_line) {
+	ret = of_irq_get(node, 0);
+	if (ret <= 0) {
 		QIIB_ERR("%s: missing key: %s\n", __func__, key);
-		goto missing_key;
+		return ret ?: -EINVAL;
 	}
+	devp->irq_line = ret;
 	QIIB_DBG("%s: %s = %d\n", __func__, key, devp->irq_line);
 
 	irqtype_data = irq_get_irq_data(devp->irq_line);
 	if (!irqtype_data) {
 		QIIB_ERR("%s: get irqdata fail:%d\n", __func__, devp->irq_line);
-		goto missing_key;
+		return -EINVAL;
 	}
 	irqtype = irqd_get_trigger_type(irqtype_data);
 	QIIB_DBG("%s: irqtype = %d\n", __func__, irqtype);
@@ -387,23 +349,64 @@ static int qiib_init_notifs(struct device_node *node, struct qiib_dev *devp)
 								&devp->nb);
 	if (IS_ERR_OR_NULL(devp->notifier_handle)) {
 		QIIB_ERR("%s: Could not register SSR notifier cb\n", __func__);
-		ret = -EINVAL;
-		goto missing_key;
+		return devp->notifier_handle ? PTR_ERR(devp->notifier_handle) : -EINVAL;
 	}
 
 	ret = request_irq(devp->irq_line, qiib_irq_handler, irqtype,
 			devp->dev_name, devp);
-	if (ret < 0) {
-		QIIB_ERR("%s: request_irq() failed on %d\n", __func__,
-				devp->irq_line);
-		goto req_irq_fail;
-	}
+	if (ret)
+		return ret;
+	devp->irq_registered = true;
+	return 0;
+}
 
-	return ret;
+static void qiib_stop_port(struct qiib_dev *devp)
+{
+	if (devp->irq_registered)
+		free_irq(devp->irq_line, devp);
+	if (!IS_ERR_OR_NULL(devp->notifier_handle))
+		qcom_unregister_ssr_notifier(devp->notifier_handle, &devp->nb);
+	put_device(&devp->dev);
+}
 
-req_irq_fail:
-	qcom_unregister_ssr_notifier(devp->notifier_handle,	&devp->nb);
-missing_key:
+static int qiib_add_port(struct device *parent, struct device_node *node, int index)
+{
+	struct qiib_dev *devp;
+	int ret;
+
+	devp = kzalloc(sizeof(*devp), GFP_KERNEL);
+	if (!devp)
+		return -ENOMEM;
+	device_initialize(&devp->dev);
+	devp->dev.release = qiib_release_port;
+	devp->dev.parent = parent;
+	devp->dev.class = qiib_info->classp;
+	devp->dev.devt = qiib_info->dev_num + index;
+	devp->i = index;
+	init_waitqueue_head(&devp->poll_wait_queue);
+	spin_lock_init(&devp->irq_pending_count_lock);
+	cdev_init(&devp->cdev, &qiib_fops);
+	devp->cdev.owner = THIS_MODULE;
+
+	ret = qiib_parse_node(node, devp);
+	if (ret)
+		goto stop;
+	ret = dev_set_name(&devp->dev, "%s", devp->dev_name);
+	if (ret)
+		goto stop;
+	devp->dev_name = dev_name(&devp->dev);
+	ret = qiib_init_notifs(node, devp);
+	if (ret)
+		goto stop;
+	ret = cdev_device_add(&devp->cdev, &devp->dev);
+	if (ret)
+		goto stop;
+
+	list_add(&devp->dev_list, &qiib_info->list);
+	WRITE_ONCE(devp->online, true);
+	return 0;
+stop:
+	qiib_stop_port(devp);
 	return ret;
 }
 
@@ -418,25 +421,20 @@ static void qiib_cleanup(void)
 	struct qiib_dev *devp;
 	struct qiib_dev *index;
 
-	mutex_lock(&qiib_info->list_lock);
 	list_for_each_entry_safe(devp, index, &qiib_info->list, dev_list) {
-		cdev_del(&devp->cdev);
+		WRITE_ONCE(devp->online, false);
+		wake_up_interruptible(&devp->poll_wait_queue);
 		list_del(&devp->dev_list);
-		device_destroy(qiib_info->classp,
-			       MKDEV(MAJOR(qiib_info->dev_num), devp->i));
-		if (devp->notifier_handle)
-			qcom_unregister_ssr_notifier(devp->notifier_handle,
-								&devp->nb);
-		kfree(devp);
+		cdev_device_del(&devp->cdev, &devp->dev);
+		qiib_stop_port(devp);
 	}
-	mutex_unlock(&qiib_info->list_lock);
 
 	if (!IS_ERR_OR_NULL(qiib_info->classp)) {
 		class_destroy(qiib_info->classp);
 		qiib_info->classp = NULL;
 	}
 
-	unregister_chrdev_region(MAJOR(qiib_info->dev_num), qiib_info->nports);
+	unregister_chrdev_region(qiib_info->dev_num, qiib_info->nports);
 }
 
 /**
@@ -462,8 +460,9 @@ static int qiib_alloc_chrdev_region(void)
 	qiib_info->classp = class_create(DEVICE_NAME);
 	if (IS_ERR(qiib_info->classp)) {
 		QIIB_ERR("%s: class_create() failed ENOMEM\n", __func__);
-		ret = -ENOMEM;
-		unregister_chrdev_region(MAJOR(qiib_info->dev_num),
+		ret = PTR_ERR(qiib_info->classp);
+		qiib_info->classp = NULL;
+		unregister_chrdev_region(qiib_info->dev_num,
 						qiib_info->nports);
 		return ret;
 	}
@@ -473,66 +472,39 @@ static int qiib_alloc_chrdev_region(void)
 
 static int qsee_ipc_irq_bridge_probe(struct platform_device *pdev)
 {
-	int ret;
 	struct device_node *node;
-	struct qiib_dev *devp;
 	int i = 0;
+	int ret = -EBUSY;
 
+	mutex_lock(&qiib_probe_lock);
+	if (qiib_info->classp)
+		goto out;
 	qiib_info->nports = of_get_available_child_count(pdev->dev.of_node);
 	if (!qiib_info->nports) {
-		QIIB_ERR("%s:Fail nports = %d\n", __func__, qiib_info->nports);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
-
 	ret = qiib_alloc_chrdev_region();
-	if (ret) {
-		QIIB_ERR("%s: chrdev_region allocation failed ret:%i\n",
-			__func__, ret);
-		return ret;
-	}
-
+	if (ret)
+		goto out;
 	for_each_available_child_of_node(pdev->dev.of_node, node) {
-		devp = kzalloc(sizeof(*devp), GFP_KERNEL);
-		if (IS_ERR_OR_NULL(devp)) {
-			QIIB_ERR("%s:Allocation failed id:%d\n", __func__, i);
-			ret = -ENOMEM;
-			goto error;
-		}
-
-		ret = qiib_parse_node(node, devp);
+		ret = qiib_add_port(&pdev->dev, node, i++);
 		if (ret) {
-			QIIB_ERR("%s:qiib_parse_node failed %d\n", __func__, i);
-			goto error;
+			of_node_put(node);
+			qiib_cleanup();
+			break;
 		}
-
-		ret = qiib_add_device(devp, i);
-		if (ret < 0) {
-			QIIB_ERR("%s: add [%s] device failed ret=%d\n",
-					__func__, devp->dev_name, ret);
-			goto error;
-		}
-
-		ret = qiib_init_notifs(node, devp);
-		if (ret < 0) {
-			QIIB_ERR("%s: qiib_init_notifs failed ret=%d\n",
-					__func__, ret);
-			goto error;
-		}
-
-		i++;
 	}
-
-	QIIB_DBG("%s: Driver Initialized.\n", __func__);
-	return 0;
-
-error:
-	qiib_cleanup();
+out:
+	mutex_unlock(&qiib_probe_lock);
 	return ret;
 }
 
 static int qsee_ipc_irq_bridge_remove(struct platform_device *pdev)
 {
+	mutex_lock(&qiib_probe_lock);
 	qiib_cleanup();
+	mutex_unlock(&qiib_probe_lock);
 	return 0;
 }
 
@@ -565,6 +537,7 @@ static int __init qsee_ipc_irq_bridge_init(void)
 	if (ret) {
 		QIIB_ERR("%s: platform driver register failed %d\n",
 			__func__, ret);
+		qiib_driver_data_deinit();
 		return ret;
 	}
 

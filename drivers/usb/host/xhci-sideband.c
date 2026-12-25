@@ -18,58 +18,49 @@ static struct sg_table *
 xhci_ring_to_sgtable(struct xhci_sideband *sb, struct xhci_ring *ring)
 {
 	struct xhci_segment *seg;
-	struct sg_table	*sgt;
-	unsigned int n_pages;
-	struct page **pages;
+	struct scatterlist *out;
+	struct sg_table *sgt;
 	struct device *dev;
-	size_t sz;
-	int i;
+	unsigned int i;
 
+	if (!ring || !ring->num_segs || !ring->first_seg)
+		return NULL;
 	dev = xhci_to_hcd(sb->xhci)->self.sysdev;
-	sz = ring->num_segs * TRB_SEGMENT_SIZE;
-	n_pages = PAGE_ALIGN(sz) >> PAGE_SHIFT;
-	pages = kvmalloc_array(n_pages, sizeof(struct page *), GFP_KERNEL);
-	if (!pages)
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
 		return NULL;
-
-	sgt = kzalloc(sizeof(struct sg_table), GFP_KERNEL);
-	if (!sgt) {
-		kvfree(pages);
-		return NULL;
-	}
-
-	seg = ring->first_seg;
-	if (!seg)
-		goto err;
+	if (sg_alloc_table(sgt, ring->num_segs, GFP_KERNEL))
+		goto free_sgt;
 
 	/*
-	 * Rings can potentially have multiple segments, create an array that
-	 * carries page references to allocated segments.  Utilize the
-	 * sg_alloc_table_from_pages() to create the sg table, and to ensure
-	 * that page links are created.
+	 * One entry per segment, including when multiple segments fit in a
+	 * host page. The temporary DMA table only describes that segment.
+	 * The ring owns the backing memory, the caller owns the output table.
 	 */
-	for (i = 0; i < ring->num_segs; i++) {
-		dma_get_sgtable(dev, sgt, seg->trbs, seg->dma,
-					TRB_SEGMENT_SIZE);
-		pages[i] = sg_page(sgt->sgl);
-		sg_free_table(sgt);
+	seg = ring->first_seg;
+	for_each_sg(sgt->sgl, out, sgt->nents, i) {
+		struct sg_table tmp = {};
+
+		if (!seg || dma_get_sgtable(dev, &tmp, seg->trbs, seg->dma,
+					    TRB_SEGMENT_SIZE))
+			goto free_entries;
+		if (tmp.nents != 1 || !tmp.sgl || tmp.sgl->length < TRB_SEGMENT_SIZE) {
+			sg_free_table(&tmp);
+			goto free_entries;
+		}
+
+		sg_set_page(out, sg_page(tmp.sgl), TRB_SEGMENT_SIZE, tmp.sgl->offset);
+		sg_dma_address(out) = seg->dma;
+		sg_dma_len(out) = TRB_SEGMENT_SIZE;
+		sg_free_table(&tmp);
 		seg = seg->next;
 	}
-
-	if (sg_alloc_table_from_pages(sgt, pages, n_pages, 0, sz, GFP_KERNEL))
-		goto err;
-	/*
-	 * Save first segment dma address to sg dma_address field for the sideband
-	 * client to have access to the IOVA of the ring.
-	 */
-	sg_dma_address(sgt->sgl) = ring->first_seg->dma;
-
 	return sgt;
 
-err:
-	kvfree(pages);
+free_entries:
+	sg_free_table(sgt);
+free_sgt:
 	kfree(sgt);
-
 	return NULL;
 }
 
@@ -210,7 +201,7 @@ EXPORT_SYMBOL_GPL(xhci_sideband_stop_endpoint);
  * transfer TRBs from. This is the starting address of the ringbuffer where the
  * sideband client should write TRBs to.
  *
- * Caller needs to free the returned sg_table
+ * Caller must call sg_free_table() and then kfree() on the returned table.
  *
  * Return: struct sg_table * if successful. NULL otherwise.
  */
@@ -242,7 +233,7 @@ EXPORT_SYMBOL_GPL(xhci_sideband_get_endpoint_buffer);
  * function returns the address of the event buffer where xHC writes
  * the transfer completion events.
  *
- * Caller needs to free the returned sg_table
+ * Caller must call sg_free_table() and then kfree() on the returned table.
  *
  * Return: struct sg_table * if successful. NULL otherwise.
  */

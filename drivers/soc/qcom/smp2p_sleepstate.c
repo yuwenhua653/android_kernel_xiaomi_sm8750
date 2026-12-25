@@ -14,91 +14,93 @@
 
 #define PROC_AWAKE_ID 12 /* 12th bit */
 #define AWAKE_BIT BIT(PROC_AWAKE_ID)
-static struct qcom_smem_state *state;
-static struct wakeup_source *notify_ws;
 
-/**
- * sleepstate_pm_notifier() - PM notifier callback function.
- * @nb:		Pointer to the notifier block.
- * @event:	Suspend state event from PM module.
- * @unused:	Null pointer from PM module.
- *
- * This function is register as callback function to get notifications
- * from the PM module on the system suspend state.
- */
+struct sleepstate {
+	struct qcom_smem_state *state;
+	struct wakeup_source *ws;
+	struct notifier_block pm_nb;
+};
+
 static int sleepstate_pm_notifier(struct notifier_block *nb,
 				  unsigned long event, void *unused)
 {
+	struct sleepstate *sl = container_of(nb, struct sleepstate, pm_nb);
+
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		qcom_smem_state_update_bits(state, AWAKE_BIT, 0);
+		qcom_smem_state_update_bits(sl->state, AWAKE_BIT, 0);
 		break;
 
 	case PM_POST_SUSPEND:
-		qcom_smem_state_update_bits(state, AWAKE_BIT, AWAKE_BIT);
+		qcom_smem_state_update_bits(sl->state, AWAKE_BIT, AWAKE_BIT);
 		break;
 	}
 
 	return NOTIFY_DONE;
 }
 
-static struct notifier_block sleepstate_pm_nb = {
-	.notifier_call = sleepstate_pm_notifier,
-	.priority = INT_MAX,
-};
-
 static irqreturn_t smp2p_sleepstate_handler(int irq, void *ctxt)
 {
-	__pm_wakeup_event(notify_ws, 200);
+	struct sleepstate *sl = ctxt;
+
+	__pm_wakeup_event(sl->ws, 200);
 	return IRQ_HANDLED;
+}
+
+static void sleepstate_unregister_ws(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
+static void sleepstate_unregister_pm(void *data)
+{
+	unregister_pm_notifier(data);
 }
 
 static int smp2p_sleepstate_probe(struct platform_device *pdev)
 {
-	int ret;
-	int irq;
 	struct device *dev = &pdev->dev;
-	struct device_node *node = dev->of_node;
+	struct sleepstate *sl;
+	unsigned int bit;
+	int ret, irq;
 
-	state = qcom_smem_state_get(&pdev->dev, 0, &ret);
-	if (IS_ERR(state))
-		return PTR_ERR(state);
-	qcom_smem_state_update_bits(state, AWAKE_BIT, AWAKE_BIT);
+	irq = of_irq_get_byname(dev->of_node, "smp2p-sleepstate-in");
+	if (irq <= 0)
+		return dev_err_probe(dev, irq ?: -EINVAL, "missing sleepstate IRQ\n");
 
-	ret = register_pm_notifier(&sleepstate_pm_nb);
-	if (ret) {
-		dev_err(dev, "%s: power state notif error %d\n", __func__, ret);
+	sl = devm_kzalloc(dev, sizeof(*sl), GFP_KERNEL);
+	if (!sl)
+		return -ENOMEM;
+	sl->state = devm_qcom_smem_state_get(dev, NULL, &bit);
+	if (IS_ERR(sl->state))
+		return PTR_ERR(sl->state);
+
+	/* Reverse devres order stops the notifier and IRQ before their targets. */
+	sl->ws = wakeup_source_register(dev, "smp2p-sleepstate");
+	if (!sl->ws)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, sleepstate_unregister_ws, sl->ws);
+	if (ret)
 		return ret;
-	}
 
-	notify_ws = wakeup_source_register(&pdev->dev, "smp2p-sleepstate");
-	if (!notify_ws) {
-		ret = -ENOMEM;
-		goto err_ws;
-	}
-
-	irq = of_irq_get_byname(node, "smp2p-sleepstate-in");
-	if (irq <= 0) {
-		dev_err(dev, "failed to get irq for smp2p_sleep_state\n");
-		ret = -EPROBE_DEFER;
-		goto err;
-	}
-	dev_dbg(dev, "got smp2p-sleepstate-in irq %d\n", irq);
-	ret = devm_request_threaded_irq(dev, irq, NULL,
-					smp2p_sleepstate_handler,
+	ret = devm_request_threaded_irq(dev, irq, NULL, smp2p_sleepstate_handler,
 					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
 					IRQF_TRIGGER_FALLING | IRQF_NO_SUSPEND,
-					"smp2p_sleepstate", dev);
-	if (ret) {
-		dev_err(dev, "fail to register smp2p threaded_irq=%d\n", irq);
-		goto err;
-	}
-	return 0;
-err:
-	wakeup_source_unregister(notify_ws);
-err_ws:
-	unregister_pm_notifier(&sleepstate_pm_nb);
-	return ret;
+					"smp2p_sleepstate", sl);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request sleepstate IRQ\n");
+
+	sl->pm_nb.notifier_call = sleepstate_pm_notifier;
+	sl->pm_nb.priority = INT_MAX;
+	ret = register_pm_notifier(&sl->pm_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, sleepstate_unregister_pm, &sl->pm_nb);
+	if (ret)
+		return ret;
+
+	/* The peer protocol uses bit 12 independently of the DT selector. */
+	return qcom_smem_state_update_bits(sl->state, AWAKE_BIT, AWAKE_BIT);
 }
 
 static const struct of_device_id smp2p_slst_match_table[] = {
@@ -114,19 +116,6 @@ static struct platform_driver smp2p_sleepstate_driver = {
 	},
 };
 
-static int __init smp2p_sleepstate_init(void)
-{
-	int ret;
-
-	ret = platform_driver_register(&smp2p_sleepstate_driver);
-	if (ret) {
-		pr_err("%s: register failed %d\n", __func__, ret);
-		return ret;
-	}
-
-	return 0;
-}
-
-module_init(smp2p_sleepstate_init);
+module_platform_driver(smp2p_sleepstate_driver);
 MODULE_DESCRIPTION("SMP2P SLEEP STATE");
 MODULE_LICENSE("GPL");
