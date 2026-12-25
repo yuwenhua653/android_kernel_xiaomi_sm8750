@@ -35,6 +35,7 @@
 
 #define DDR_STATS_MAGIC_KEY	0xA1157A75
 #define DDR_STATS_MAX_NUM_MODES	0x14
+#define DDR_STATS_LPM_MODES	4
 #define MAX_DRV			QCOM_STATS_DDR_VOTES
 #define MAX_MSG_LEN		64
 #define DRV_ABSENT		0xdeaddead
@@ -225,8 +226,8 @@ bool has_system_slept(bool *debug_aoss)
 
 	}
 
-	if (cxsd_entered && !aosd_entered)
-		*debug_aoss = true;
+	if (debug_aoss)
+		*debug_aoss = cxsd_entered && !aosd_entered;
 
 	return sleep_flag;
 }
@@ -299,7 +300,7 @@ static u64 qcom_stats_fill_ddr_stats(void __iomem *reg, struct sleep_stats *data
 
 	for (i = 0; i < *entry_count; i++) {
 		data[i].count = readl_relaxed(reg + DDR_STATS_COUNT_ADDR);
-		if ((i >= 0x4) && (ddr_stats_is_freq_overtime(&data[i]))) {
+		if (i >= DDR_STATS_LPM_MODES && ddr_stats_is_freq_overtime(&data[i])) {
 			*entry_count = 0;
 			pr_err("ddr_stats: Freq update failed\n");
 			return 0;
@@ -915,11 +916,13 @@ static int ddr_stats_show(struct seq_file *s, void *d)
 	int i, lpm_count = 0;
 
 	accumulated_duration = qcom_stats_fill_ddr_stats(reg, data, &entry_count);
+	if (entry_count < DDR_STATS_LPM_MODES)
+		return -EIO;
 
-	for (i = 0; i < DDR_STATS_NUM_MODES_ADDR; i++)
+	for (i = 0; i < DDR_STATS_LPM_MODES; i++)
 		accumulated_duration_ddr_mode += data[i].accumulated;
 
-	for (i = 0; i < DDR_STATS_NUM_MODES_ADDR; i++)
+	for (i = 0; i < DDR_STATS_LPM_MODES; i++)
 		print_ddr_stats(s, &lpm_count, &data[i], accumulated_duration_ddr_mode);
 
 	if (!accumulated_duration) {
@@ -928,7 +931,7 @@ static int ddr_stats_show(struct seq_file *s, void *d)
 	}
 
 	accumulated_duration -= accumulated_duration_ddr_mode;
-	for (i = DDR_STATS_NUM_MODES_ADDR; i < entry_count; i++)
+	for (i = DDR_STATS_LPM_MODES; i < entry_count; i++)
 		print_ddr_stats(s, &lpm_count, &data[i], accumulated_duration);
 
 	return 0;

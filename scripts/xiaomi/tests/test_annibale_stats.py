@@ -27,6 +27,8 @@ class StatsProvider(unittest.TestCase):
         ]
         functions = [
             section('static bool ddr_stats_is_freq_overtime', 'static int qcom_stats_device_open'),
+            section('static inline void get_sleep_stat_name', 'bool has_subsystem_slept('),
+            section('static void print_ddr_stats(', 'static int island_stats_show('),
             section('static const char *qcom_stats_ioctl_name', 'static const struct file_operations'),
             section('int ddr_stats_get_residency(', 'int ddr_stats_get_change_his('),
             section('int llc_stats_get_active_scids(', 'static void qcom_print_stats'),

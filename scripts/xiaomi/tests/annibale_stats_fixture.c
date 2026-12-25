@@ -134,7 +134,48 @@ static int qcom_stats_copy_to_user(unsigned long arg, struct sleep_stats *data, 
 	return 0;
 }
 
+static struct sleep_stats *a_system_stats, *b_system_stats;
+struct seq_file { void *private; int lines; };
+#define strim(text) ((void)(text))
+#define pr_warn(...)
+static void seq_printf(struct seq_file *s, const char *fmt, ...)
+{
+	++s->lines;
+}
+#define seq_puts seq_printf
+
 /* PRODUCTION */
+
+static void check_pm_and_debugfs(void)
+{
+	struct sleep_stats after[3] = { 0 };
+	u32 *base = regs + cfg.ddr_stats_offset / 4;
+	struct seq_file seq = { .private = base };
+	bool debug_aoss = true;
+
+	a_system_stats = after;
+	b_system_stats = rpm;
+	after[1].count = rpm[1].count;
+	assert(!has_system_slept(&debug_aoss) && !debug_aoss);
+	after[0].count = rpm[0].count;
+	after[1].count = 0;
+	assert(!has_system_slept(&debug_aoss) && debug_aoss);
+	assert(!has_system_slept(NULL));
+	after[0].count = 0;
+	assert(has_system_slept(&debug_aoss) && !debug_aoss);
+	a_system_stats = b_system_stats = NULL;
+
+	base[1] = 21;
+	assert(ddr_stats_show(&seq, NULL) == -EIO && !seq.lines);
+	base[1] = 3;
+	assert(ddr_stats_show(&seq, NULL) == -EIO && !seq.lines);
+	base[1] = 5;
+	assert(ddr_stats_show(&seq, NULL) == -EIO && !seq.lines);
+	base[1] = 4;
+	base[4] = 10;
+	assert(!ddr_stats_show(&seq, NULL) && seq.lines == 4);
+	base[1] = 0;
+}
 
 static void check_routes(void)
 {
@@ -294,6 +335,7 @@ int main(void)
 	struct ddr_stats_ss_vote_info ddr[28];
 
 	check_routes();
+	check_pm_and_debugfs();
 	check_votes();
 	pause_reader = true;
 	assert(!pthread_barrier_init(&gate, NULL, 2));
