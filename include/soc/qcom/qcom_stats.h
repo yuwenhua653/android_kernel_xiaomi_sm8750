@@ -7,6 +7,8 @@
 #ifndef __QCOM_STATS_H__
 #define __QCOM_STATS_H__
 
+#include <linux/types.h>
+
 #define DDR_HISTORY_MAX_ELEMENTS	0x2
 #define NUM_MAX_SCID	64
 #define LLC_ISLAND_STATS_RESVD	3
@@ -47,7 +49,21 @@ struct qcom_stats_cx_vote_info {
 	u8 level; /* CX LEVEL */
 };
 
+/* Copy-out API. No firmware pointers or private driver structures escape. */
+struct qcom_sleep_snapshot {
+	u32 stat_type;
+	u32 count;
+	u64 last_entered_at;
+	u64 last_exited_at;
+	u64 accumulated;
+};
+
+#define QCOM_STATS_DDR_VOTES	28
+#define QCOM_STATS_CX_VOTES	(QCOM_STATS_DDR_VOTES + 1)
+
 #if IS_ENABLED(CONFIG_QCOM_STATS)
+
+int qcom_stats_read_sleep(const char *name, struct qcom_sleep_snapshot *out);
 
 int ddr_stats_get_ss_count(void);
 int ddr_stats_get_ss_vote_info(int ss_count,

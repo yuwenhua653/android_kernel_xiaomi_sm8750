@@ -44,4 +44,12 @@ config BFQ_CGROUP_DEBUG
 	Enable some debugging help. Currently it exports additional stat
 	files in a cgroup which can be useful for debugging.
 
+config CPQ_IOSCHED
+	tristate "Command Priority Queueing I/O scheduler"
+	depends on CPUSETS
+	help
+	  Build the CPQ multiqueue scheduler for conventional block devices.
+	  It distinguishes foreground and background Android cpusets.
+	  Building the module does not select a default I/O scheduler.
+
 endmenu
