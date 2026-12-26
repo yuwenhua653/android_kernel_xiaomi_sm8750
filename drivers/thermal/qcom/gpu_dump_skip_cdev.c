@@ -4,6 +4,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -16,121 +17,126 @@
 #define GPU_DUMP_SKIP_MAX_LVL   1
 
 struct gpu_dump_skip_cdev {
-	uint8_t gup_dump_skip_state;
-	struct thermal_cooling_device *cdev;
-	struct device *dev;
+	struct mutex lock;
 	struct nvmem_cell *cell;
 	struct device_node *np;
+	u8 state;
 };
 
 static int gpu_dump_skip_set_state(struct thermal_cooling_device *cdev,
-					unsigned long state)
+				   unsigned long state)
 {
-	struct gpu_dump_skip_cdev *gpu_dump_skip_cdev = cdev->devdata;
+	struct gpu_dump_skip_cdev *skip = cdev->devdata;
 	void __iomem *addr;
+	int ret = 0;
+	u8 value;
 
 	if (state > GPU_DUMP_SKIP_MAX_LVL)
 		return -EINVAL;
 
-	if (gpu_dump_skip_cdev->gup_dump_skip_state == state)
-		return 0;
+	mutex_lock(&skip->lock);
+	if (skip->state == state)
+		goto unlock;
 
-	gpu_dump_skip_cdev->gup_dump_skip_state = state;
-
-	if (gpu_dump_skip_cdev->cell)
-		nvmem_cell_write(gpu_dump_skip_cdev->cell,
-				&gpu_dump_skip_cdev->gup_dump_skip_state,
-				sizeof(gpu_dump_skip_cdev->gup_dump_skip_state));
-
-	addr =  of_iomap(gpu_dump_skip_cdev->np, 0);
+	/* Map IMEM first so an unavailable mapping cannot change SDAM. */
+	addr = of_iomap(skip->np, 0);
 	if (!addr) {
-		pr_err("Failed to  of_iomap\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unlock;
 	}
-	__raw_writel(gpu_dump_skip_cdev->gup_dump_skip_state, addr);
-	iounmap(addr);
 
-	return 0;
+	value = state;
+	ret = nvmem_cell_write(skip->cell, &value, sizeof(value));
+	if (ret == sizeof(value)) {
+		__raw_writel(state, addr);
+		skip->state = state;
+		ret = 0;
+	} else if (ret >= 0) {
+		ret = -EIO;
+	}
+	iounmap(addr);
+unlock:
+	mutex_unlock(&skip->lock);
+	return ret;
 }
 
 static int gpu_dump_skip_get_state(struct thermal_cooling_device *cdev,
-					unsigned long *state)
+				   unsigned long *state)
 {
+	struct gpu_dump_skip_cdev *skip = cdev->devdata;
 
-	struct gpu_dump_skip_cdev *gpu_dump_skip_cdev = cdev->devdata;
-
-	*state = (gpu_dump_skip_cdev->gup_dump_skip_state) ?
-			GPU_DUMP_SKIP_MAX_LVL : 0;
+	/* The thermal sysfs read path does not hold cdev->lock. */
+	mutex_lock(&skip->lock);
+	*state = skip->state ? GPU_DUMP_SKIP_MAX_LVL : 0;
+	mutex_unlock(&skip->lock);
 
 	return 0;
 }
 
 static int gpu_dump_skip_get_max_state(struct thermal_cooling_device *cdev,
-					unsigned long *state)
+				       unsigned long *state)
 {
 	*state = GPU_DUMP_SKIP_MAX_LVL;
 	return 0;
 }
 
-static struct thermal_cooling_device_ops gpu_dump_skip_ops = {
+static const struct thermal_cooling_device_ops gpu_dump_skip_ops = {
 	.set_cur_state = gpu_dump_skip_set_state,
 	.get_cur_state = gpu_dump_skip_get_state,
 	.get_max_state = gpu_dump_skip_get_max_state,
 };
 
+static void gpu_dump_skip_put_node(void *data)
+{
+	of_node_put(data);
+}
+
 static int gpu_dump_skip_probe(struct platform_device *pdev)
 {
-	int ret = 0;
-	const char *name;
-	char cdev_name[THERMAL_NAME_LENGTH] = GPU_DUMP_SKIP_CDEV_NAME;
-	struct device_node *gpu_dump_np = pdev->dev.of_node;
 	struct device *dev = &pdev->dev;
-	struct gpu_dump_skip_cdev *gpu_dump_skip_cdev = NULL;
+	struct thermal_cooling_device *cdev;
+	struct gpu_dump_skip_cdev *skip;
+	struct resource res;
+	const char *name;
+	int ret;
 
-	gpu_dump_skip_cdev = devm_kzalloc(&pdev->dev, sizeof(*gpu_dump_skip_cdev),
-					GFP_KERNEL);
-	if (!gpu_dump_skip_cdev)
-		return -ENOMEM;
-
-	ret = of_property_read_string(pdev->dev.of_node, "nvmem-cell-names", &name);
+	ret = of_property_read_string(dev->of_node, "nvmem-cell-names", &name);
 	if (ret) {
 		pr_debug("Reset thermal flag sdam not available\n");
 		return 0;
 	}
 
-	gpu_dump_skip_cdev->cell = nvmem_cell_get(&pdev->dev, name);
-	if (IS_ERR(gpu_dump_skip_cdev->cell)) {
-		dev_err(&pdev->dev, "failed to get nvmem cell %s\n", name);
-		return PTR_ERR(gpu_dump_skip_cdev->cell);
-	}
+	skip = devm_kzalloc(dev, sizeof(*skip), GFP_KERNEL);
+	if (!skip)
+		return -ENOMEM;
 
-	gpu_dump_skip_cdev->np = of_find_compatible_node(NULL, NULL,
-				"qcom,msm-imem-gpu-dump-skip");
-	if (!gpu_dump_skip_cdev->np)
+	skip->cell = devm_nvmem_cell_get(dev, name);
+	if (IS_ERR(skip->cell))
+		return dev_err_probe(dev, PTR_ERR(skip->cell), "failed to get nvmem cell %s\n",
+				     name);
+
+	skip->np = of_find_compatible_node(NULL, NULL, "qcom,msm-imem-gpu-dump-skip");
+	if (!skip->np)
 		return -ENOENT;
 
-	gpu_dump_skip_cdev->gup_dump_skip_state = GPU_DUMP_SKIP_MAX_LVL + 1;
-	gpu_dump_skip_cdev->cdev = devm_thermal_of_cooling_device_register(&pdev->dev,
-				gpu_dump_np, cdev_name, gpu_dump_skip_cdev,
-				&gpu_dump_skip_ops);
-	if (IS_ERR(gpu_dump_skip_cdev->cdev)) {
-		ret = PTR_ERR(gpu_dump_skip_cdev->cdev);
-		dev_err(dev, "Cdev register failed for %s, ret:%d\n",
-			cdev_name, ret);
-	}
+	ret = devm_add_action_or_reset(dev, gpu_dump_skip_put_node, skip->np);
+	if (ret)
+		return ret;
+	if (!of_device_is_available(skip->np))
+		return -ENODEV;
+	ret = of_address_to_resource(skip->np, 0, &res);
+	if (ret)
+		return ret;
+	if (!IS_ALIGNED(res.start, sizeof(u32)) || resource_size(&res) < sizeof(u32))
+		return -EINVAL;
 
-	return ret;
-}
-
-static int gpu_dump_skip_remove(struct platform_device *pdev)
-{
-	struct gpu_dump_skip_cdev *gpu_dump_skip_cdev =
-		(struct gpu_dump_skip_cdev *)dev_get_drvdata(&pdev->dev);
-
-	if (gpu_dump_skip_cdev->cell)
-		nvmem_cell_put(gpu_dump_skip_cdev->cell);
-
-	return 0;
+	/* Register last so devres drains callbacks before releasing either target. */
+	mutex_init(&skip->lock);
+	skip->state = GPU_DUMP_SKIP_MAX_LVL + 1;
+	cdev = devm_thermal_of_cooling_device_register(dev, dev->of_node,
+						      GPU_DUMP_SKIP_CDEV_NAME, skip,
+						      &gpu_dump_skip_ops);
+	return PTR_ERR_OR_ZERO(cdev);
 }
 
 static const struct of_device_id gpu_dump_skip_match[] = {
@@ -140,7 +146,6 @@ static const struct of_device_id gpu_dump_skip_match[] = {
 
 static struct platform_driver gpu_dump_skip_driver = {
 	.probe		= gpu_dump_skip_probe,
-	.remove         = gpu_dump_skip_remove,
 	.driver		= {
 		.name = KBUILD_MODNAME,
 		.of_match_table = gpu_dump_skip_match,
