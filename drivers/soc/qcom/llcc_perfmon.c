@@ -8,10 +8,12 @@
 
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/mutex.h>
 #include <linux/bitops.h>
 #include <linux/io.h>
 #include <linux/hrtimer.h>
+#include <linux/workqueue.h>
 #include <linux/regmap.h>
 #include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/module.h>
@@ -103,12 +105,12 @@ enum fltr_config {
  * @port_configd:	Number of perfmon port configuration supported
  * @mutex:		mutex to protect this structure
  * @hrtimer:		hrtimer instance for timer functionality
- * @expires:		timer expire time in nano seconds
+ * @dump_work:		samples counters under the same mutex as sysfs
+ * @expires:		timer period in nanoseconds, zero disables periodic sampling
  * @num_mc:		number of MCS
  * @version:		Version information of llcc block
  * @clock:		clock node to enable qdss
- * @clock_enabled:	flag to control profiling enable and disable
- * @version:		driver version of llcc-qcom
+ * @running:		monitor active with a single optional clock reference
  * @mc_proftag:		Prof tag to MC
  */
 struct llcc_perfmon_private {
@@ -127,56 +129,70 @@ struct llcc_perfmon_private {
 	unsigned int port_configd;
 	struct mutex mutex;
 	struct hrtimer hrtimer;
+	struct work_struct dump_work;
 	ktime_t expires;
 	unsigned int num_mc;
 	unsigned int version;
 	struct clk *clock;
-	bool clock_enabled;
+	bool running;
 	unsigned long mc_proftag;
 };
 
-static inline void llcc_bcast_write(struct llcc_perfmon_private *llcc_priv,
+static inline int llcc_bcast_write(struct llcc_perfmon_private *llcc_priv,
 			unsigned int offset, uint32_t val)
 {
-	regmap_write(llcc_priv->llcc_bcast_map, offset, val);
+	return regmap_write(llcc_priv->llcc_bcast_map, offset, val);
 }
 
-static inline void llcc_bcast_read(struct llcc_perfmon_private *llcc_priv,
+static inline int llcc_bcast_read(struct llcc_perfmon_private *llcc_priv,
 		unsigned int offset, uint32_t *val)
 {
-	regmap_read(llcc_priv->llcc_bcast_map, offset, val);
+	*val = 0;
+	return regmap_read(llcc_priv->llcc_bcast_map, offset, val);
 }
 
-static void llcc_bcast_modify(struct llcc_perfmon_private *llcc_priv,
+static int llcc_bcast_modify(struct llcc_perfmon_private *llcc_priv,
 		unsigned int offset, uint32_t val, uint32_t mask)
 {
 	uint32_t readval;
+	int ret;
 
-	llcc_bcast_read(llcc_priv, offset, &readval);
+	ret = llcc_bcast_read(llcc_priv, offset, &readval);
+	if (ret)
+		return ret;
+
 	readval &= ~mask;
 	readval |= val & mask;
-	llcc_bcast_write(llcc_priv, offset, readval);
+	return llcc_bcast_write(llcc_priv, offset, readval);
 }
 
-static void perfmon_counter_dump(struct llcc_perfmon_private *llcc_priv)
+static int perfmon_counter_dump(struct llcc_perfmon_private *llcc_priv)
 {
 	struct llcc_perfmon_counter_map *counter_map;
 	uint32_t val;
 	unsigned int i, j, offset;
+	int ret;
 
 	if (!llcc_priv->configured_cntrs)
-		return;
+		return 0;
 
 	offset = PERFMON_DUMP(llcc_priv->version);
-	llcc_bcast_write(llcc_priv, offset, MONITOR_DUMP);
+	ret = llcc_bcast_write(llcc_priv, offset, MONITOR_DUMP);
+	if (ret)
+		return ret;
+
 	for (i = 0; i < llcc_priv->configured_cntrs; i++) {
 		counter_map = &llcc_priv->configured[i];
 		offset = LLCC_COUNTER_n_VALUE(llcc_priv->version, i);
 		for (j = 0; j < llcc_priv->num_banks; j++) {
-			regmap_read(llcc_priv->llcc_map[j], offset, &val);
+			ret = regmap_read(llcc_priv->llcc_map[j], offset, &val);
+			if (ret)
+				return ret;
 			counter_map->counter_dump[j] += val;
 		}
 	}
+
+	return 0;
 }
 
 static ssize_t perfmon_counter_dump_show(struct device *dev, struct device_attribute *attr,
@@ -188,17 +204,21 @@ static ssize_t perfmon_counter_dump_show(struct device *dev, struct device_attri
 	unsigned long long total;
 	ssize_t cnt = 0;
 
-	if (llcc_priv->configured_cntrs == 0) {
-		pr_err("counters not configured\n");
-		return cnt;
-	}
+	mutex_lock(&llcc_priv->mutex);
+	if (!llcc_priv->configured_cntrs)
+		goto out;
 
-	perfmon_counter_dump(llcc_priv);
+	cnt = perfmon_counter_dump(llcc_priv);
+	if (cnt)
+		goto out;
+
 	for (i = 0; i < llcc_priv->configured_cntrs; i++) {
 		total = 0;
 		counter_map = &llcc_priv->configured[i];
 
-		if (counter_map->port_sel == EVENT_PORT_BEAC && llcc_priv->num_mc > 1) {
+		if (llcc_priv->version < LLCC_VERSION_6 &&
+		    counter_map->port_sel == EVENT_PORT_BEAC && llcc_priv->num_mc > 1 &&
+		    i + 1 < llcc_priv->configured_cntrs) {
 			/* DBX uses 2 counters for BEAC 0 & 1 */
 			i++;
 			for (j = 0; j < llcc_priv->num_banks; j++) {
@@ -230,9 +250,8 @@ static ssize_t perfmon_counter_dump_show(struct device *dev, struct device_attri
 		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "0x%016llx\n", total);
 	}
 
-	if (llcc_priv->expires)
-		hrtimer_forward_now(&llcc_priv->hrtimer, llcc_priv->expires);
-
+out:
+	mutex_unlock(&llcc_priv->mutex);
 	return cnt;
 }
 
@@ -293,6 +312,29 @@ static void remove_filters(struct llcc_perfmon_private *llcc_priv)
 	pr_info("All Filters removed\n");
 }
 
+/*
+ * Called with the monitor mutex held. The hrtimer only queues work, so
+ * canceling the timer here never waits for a task holding this mutex.
+ */
+static int llcc_perfmon_stop(struct llcc_perfmon_private *priv)
+{
+	u32 mask = PERFMON_MODE_MONITOR_MODE_MASK | PERFMON_MODE_MONITOR_EN_MASK |
+		   PERFMON_MODE_DUMP_SEL_MASK;
+	int ret, reset;
+
+	hrtimer_cancel(&priv->hrtimer);
+	if (!priv->running)
+		return 0;
+
+	priv->running = false;
+	ret = llcc_bcast_modify(priv, PERFMON_MODE(priv->version), 0, mask);
+	reset = llcc_bcast_write(priv, PERFMON_NUM_CNTRS_DUMP_CFG(priv->version),
+				 DUMP_NUM_COUNTERS_MASK);
+	clk_disable_unprepare(priv->clock);
+
+	return ret ? ret : reset;
+}
+
 static void remove_counters(struct llcc_perfmon_private *llcc_priv)
 {
 	u32 i, offset, val;
@@ -303,6 +345,10 @@ static void remove_counters(struct llcc_perfmon_private *llcc_priv)
 		pr_err("Counters are not configured\n");
 		return;
 	}
+
+	if (llcc_perfmon_stop(llcc_priv))
+		pr_err("Failed to stop LLCC monitor\n");
+	llcc_priv->removed_cntrs = 0;
 
 	/* Remove the counters configured for ports */
 	for (i = 0; i < llcc_priv->configured_cntrs; i++) {
@@ -455,7 +501,7 @@ static ssize_t perfmon_configure_store(struct device *dev, struct device_attribu
 				beac_res_cntrs = llcc_priv->num_mc;
 		}
 
-		if (j == (MAX_CNTR - beac_res_cntrs)) {
+		if (j >= MAX_CNTR - beac_res_cntrs) {
 			pr_err("All counters already used\n");
 			break;
 		}
@@ -567,6 +613,9 @@ static ssize_t perfmon_remove_store(struct device *dev, struct device_attribute 
 			goto out_remove_store_err;
 		}
 
+		if (j >= llcc_priv->configured_cntrs)
+			break;
+
 		/* Counter mapping for last removed counter */
 		counter_map = &llcc_priv->configured[j];
 
@@ -609,10 +658,10 @@ static ssize_t perfmon_remove_store(struct device *dev, struct device_attribute 
 		}
 
 		beac_res_cntrs = 0;
-		if (port_sel == EVENT_PORT_BEAC)
+		if (llcc_priv->version < LLCC_VERSION_6 && port_sel == EVENT_PORT_BEAC)
 			beac_res_cntrs = llcc_priv->num_mc;
 
-		if (j == (llcc_priv->configured_cntrs - beac_res_cntrs))
+		if (j + beac_res_cntrs >= llcc_priv->configured_cntrs)
 			break;
 
 		/* put dummy values */
@@ -621,7 +670,7 @@ static ssize_t perfmon_remove_store(struct device *dev, struct device_attribute 
 		counter_map->event_sel = UNKNOWN_EVENT;
 
 		port_ops->event_config(llcc_priv, event_sel, &j, false);
-		llcc_priv->removed_cntrs++;
+		llcc_priv->removed_cntrs = j + 1;
 		pr_info("removed counter %2d for event %3ld from port %2ld\n", j++, event_sel,
 				port_sel);
 		if ((llcc_priv->enables_port & (1 << port_sel)) && port_ops->event_enable)
@@ -644,6 +693,8 @@ static ssize_t perfmon_remove_store(struct device *dev, struct device_attribute 
 
 	if (j == llcc_priv->configured_cntrs) {
 		pr_info("All counters removed\n");
+		if (llcc_perfmon_stop(llcc_priv))
+			pr_err("Failed to stop LLCC monitor\n");
 		llcc_priv->configured_cntrs = 0;
 		llcc_priv->removed_cntrs = 0;
 	}
@@ -698,12 +749,13 @@ static ssize_t perfmon_filter_config_store(struct device *dev, struct device_att
 	u8 filter_idx = FILTER_0, i;
 	bool filter_status;
 
+	mutex_lock(&llcc_priv->mutex);
 	if (llcc_priv->configured_cntrs) {
 		pr_err("remove configured events and try\n");
+		mutex_unlock(&llcc_priv->mutex);
 		return count;
 	}
 
-	mutex_lock(&llcc_priv->mutex);
 	token = strsep((char **)&buf, delim);
 	if (token != NULL)
 		fil_applied = find_filter_type(token);
@@ -841,17 +893,18 @@ static ssize_t perfmon_filter_remove_store(struct device *dev, struct device_att
 	enum filter_type fil_applied = UNKNOWN_FILTER;
 	u8 filter_idx = FILTER_0, i, j;
 
+	mutex_lock(&llcc_priv->mutex);
 	if (llcc_priv->fltr_logic == no_fltr) {
 		pr_err("Filters are not applied\n");
-		return count;
+		goto filter_remove_free;
 	}
 
 	if (llcc_priv->configured_cntrs) {
 		pr_err("remove configured events and try\n");
+		mutex_unlock(&llcc_priv->mutex);
 		return count;
 	}
 
-	mutex_lock(&llcc_priv->mutex);
 	token = strsep((char **)&buf, delim);
 	if (token && sysfs_streq(token, "REMOVE")) {
 		remove_filters(llcc_priv);
@@ -958,99 +1011,78 @@ filter_remove_free:
 	return count;
 }
 
-static ssize_t perfmon_start_store(struct device *dev, struct device_attribute *attr,
-		const char *buf, size_t count)
+static int llcc_perfmon_start(struct llcc_perfmon_private *priv)
 {
-	struct llcc_perfmon_private *llcc_priv = dev_get_drvdata(dev);
-	uint32_t val = 0, mask_val, offset, cntr_num = DUMP_NUM_COUNTERS_MASK;
+	u32 mask = PERFMON_MODE_MONITOR_MODE_MASK | PERFMON_MODE_MONITOR_EN_MASK |
+		   PERFMON_MODE_DUMP_SEL_MASK;
+	u32 count;
+	int ret;
+
+	if (!priv->configured_cntrs || priv->configured_cntrs > MAX_CNTR)
+		return -EINVAL;
+
+	/* Repeated starts may update the number of counters but own one clock. */
+	if (!priv->running) {
+		ret = clk_prepare_enable(priv->clock);
+		if (ret)
+			return ret;
+		priv->running = true;
+	}
+
+	count = ((priv->configured_cntrs - 1) << DUMP_NUM_COUNTERS_SHIFT) &
+		DUMP_NUM_COUNTERS_MASK;
+	ret = llcc_bcast_modify(priv, PERFMON_MODE(priv->version),
+				(MANUAL_MODE | MONITOR_EN) & ~DUMP_SEL, mask);
+	if (!ret)
+		ret = llcc_bcast_write(priv, PERFMON_NUM_CNTRS_DUMP_CFG(priv->version),
+				       count);
+	if (ret) {
+		llcc_perfmon_stop(priv);
+		return ret;
+	}
+
+	if (priv->expires)
+		hrtimer_start(&priv->hrtimer, priv->expires, HRTIMER_MODE_REL_PINNED);
+
+	return 0;
+}
+
+static ssize_t perfmon_start_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct llcc_perfmon_private *priv = dev_get_drvdata(dev);
 	unsigned long start;
-	int ret = 0;
+	int ret;
 
 	if (kstrtoul(buf, 0, &start))
 		return -EINVAL;
 
-	if (!llcc_priv->configured_cntrs) {
-		pr_err("Perfmon not configured\n");
-		return -EINVAL;
-	}
+	mutex_lock(&priv->mutex);
+	ret = start ? llcc_perfmon_start(priv) : llcc_perfmon_stop(priv);
+	mutex_unlock(&priv->mutex);
+	if (ret)
+		return ret;
 
-	mutex_lock(&llcc_priv->mutex);
-	if (start) {
-		if (llcc_priv->clock) {
-			ret = clk_prepare_enable(llcc_priv->clock);
-			if (ret) {
-				mutex_unlock(&llcc_priv->mutex);
-				pr_err("clock not enabled\n");
-				return -EINVAL;
-			}
-			llcc_priv->clock_enabled = true;
-		}
-		val = MANUAL_MODE | MONITOR_EN;
-		val &= ~DUMP_SEL;
-		if (llcc_priv->expires) {
-			if (hrtimer_is_queued(&llcc_priv->hrtimer))
-				hrtimer_forward_now(&llcc_priv->hrtimer, llcc_priv->expires);
-			else
-				hrtimer_start(&llcc_priv->hrtimer, llcc_priv->expires,
-						HRTIMER_MODE_REL_PINNED);
-		}
-
-		cntr_num = (((llcc_priv->configured_cntrs - 1) & DUMP_NUM_COUNTERS_MASK) <<
-				DUMP_NUM_COUNTERS_SHIFT);
-	} else {
-		if (llcc_priv->expires)
-			hrtimer_cancel(&llcc_priv->hrtimer);
-	}
-
-	mask_val = PERFMON_MODE_MONITOR_MODE_MASK | PERFMON_MODE_MONITOR_EN_MASK |
-		PERFMON_MODE_DUMP_SEL_MASK;
-	offset = PERFMON_MODE(llcc_priv->version);
-
-	/* Check to ensure that register write for stopping perfmon should only happen
-	 * if clock is already prepared.
-	 */
-	if (llcc_priv->clock) {
-		if (llcc_priv->clock_enabled) {
-			llcc_bcast_modify(llcc_priv, offset, val, mask_val);
-			if (!start) {
-				clk_disable_unprepare(llcc_priv->clock);
-				llcc_priv->clock_enabled = false;
-			}
-		}
-	} else {
-		/* For RUMI environment where clock node is not available */
-		llcc_bcast_modify(llcc_priv, offset, val, mask_val);
-	}
-
-	/* Updating total counters to dump info, based on configured counters */
-	offset = PERFMON_NUM_CNTRS_DUMP_CFG(llcc_priv->version);
-	llcc_bcast_write(llcc_priv, offset, cntr_num);
-
-	mutex_unlock(&llcc_priv->mutex);
 	return count;
 }
 
 static ssize_t perfmon_ns_periodic_dump_store(struct device *dev, struct device_attribute *attr,
-		const char *buf, size_t count)
+					     const char *buf, size_t count)
 {
-	struct llcc_perfmon_private *llcc_priv = dev_get_drvdata(dev);
+	struct llcc_perfmon_private *priv = dev_get_drvdata(dev);
+	s64 period;
 
-	if (kstrtos64(buf, 0, &llcc_priv->expires))
+	if (kstrtos64(buf, 0, &period) || period < 0)
 		return -EINVAL;
 
-	mutex_lock(&llcc_priv->mutex);
-	if (!llcc_priv->expires) {
-		hrtimer_cancel(&llcc_priv->hrtimer);
-		mutex_unlock(&llcc_priv->mutex);
-		return count;
-	}
+	mutex_lock(&priv->mutex);
+	/* Publish a new period only after the previous callback has returned. */
+	hrtimer_cancel(&priv->hrtimer);
+	priv->expires = period;
+	if (period && priv->running)
+		hrtimer_start(&priv->hrtimer, period, HRTIMER_MODE_REL_PINNED);
+	mutex_unlock(&priv->mutex);
 
-	if (hrtimer_is_queued(&llcc_priv->hrtimer))
-		hrtimer_forward_now(&llcc_priv->hrtimer, llcc_priv->expires);
-	else
-		hrtimer_start(&llcc_priv->hrtimer, llcc_priv->expires, HRTIMER_MODE_REL_PINNED);
-
-	mutex_unlock(&llcc_priv->mutex);
 	return count;
 }
 
@@ -1062,18 +1094,23 @@ static ssize_t perfmon_scid_status_show(struct device *dev, struct device_attrib
 	unsigned int i, j, offset;
 	ssize_t cnt = 0;
 	unsigned long total;
+	int ret;
 
 	for (i = 0; i < SCID_MAX(llcc_priv->version); i++) {
 		total = 0;
 		offset = TRP_SCID_n_STATUS(i);
 		for (j = 0; j < llcc_priv->num_banks; j++) {
-			regmap_read(llcc_priv->llcc_map[j], offset, &val);
+			ret = regmap_read(llcc_priv->llcc_map[j], offset, &val);
+			if (ret)
+				return ret;
 			val = (val & TRP_SCID_STATUS_CURRENT_CAP_MASK) >>
 				TRP_SCID_STATUS_CURRENT_CAP_SHIFT;
 			total += val;
 		}
 
-		llcc_bcast_read(llcc_priv, offset, &val);
+		ret = llcc_bcast_read(llcc_priv, offset, &val);
+		if (ret)
+			return ret;
 		if (val & TRP_SCID_STATUS_ACTIVE_MASK)
 			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "SCID %02d %10s", i, "ACTIVE");
 		else
@@ -1090,11 +1127,13 @@ static ssize_t perfmon_beac_mc_proftag_store(struct device *dev, struct device_a
 		const char *buf, size_t count)
 {
 	struct llcc_perfmon_private *llcc_priv = dev_get_drvdata(dev);
+	unsigned long tag;
 
-	if (kstrtoul(buf, 0, &llcc_priv->mc_proftag))
+	if (kstrtoul(buf, 0, &tag))
 		return -EINVAL;
 
 	mutex_lock(&llcc_priv->mutex);
+	llcc_priv->mc_proftag = tag;
 
 	switch (llcc_priv->mc_proftag) {
 	case MCPROF_FEAC_FLTR_0:
@@ -2328,14 +2367,38 @@ static void llcc_register_event_port(struct llcc_perfmon_private *llcc_priv,
 	llcc_priv->port_ops[event_port_num] = ops;
 }
 
+static void llcc_perfmon_dump_work(struct work_struct *work)
+{
+	struct llcc_perfmon_private *priv = container_of(work, struct llcc_perfmon_private,
+							dump_work);
+
+	mutex_lock(&priv->mutex);
+	if (priv->running && priv->expires && perfmon_counter_dump(priv))
+		pr_err_ratelimited("Failed to sample LLCC counters\n");
+	mutex_unlock(&priv->mutex);
+}
+
 static enum hrtimer_restart llcc_perfmon_timer_handler(struct hrtimer *hrtimer)
 {
 	struct llcc_perfmon_private *llcc_priv = container_of(hrtimer, struct llcc_perfmon_private,
 			hrtimer);
 
-	perfmon_counter_dump(llcc_priv);
+	schedule_work(&llcc_priv->dump_work);
 	hrtimer_forward_now(&llcc_priv->hrtimer, llcc_priv->expires);
 	return HRTIMER_RESTART;
+}
+
+static void llcc_perfmon_quiesce(struct platform_device *pdev)
+{
+	struct llcc_perfmon_private *llcc_priv = platform_get_drvdata(pdev);
+
+	mutex_lock(&llcc_priv->mutex);
+	if (llcc_perfmon_stop(llcc_priv))
+		dev_warn(&pdev->dev, "Failed to stop LLCC monitor\n");
+	mutex_unlock(&llcc_priv->mutex);
+	cancel_work_sync(&llcc_priv->dump_work);
+	mutex_destroy(&llcc_priv->mutex);
+	platform_set_drvdata(pdev, NULL);
 }
 
 static int llcc_perfmon_probe(struct platform_device *pdev)
@@ -2344,13 +2407,21 @@ static int llcc_perfmon_probe(struct platform_device *pdev)
 	struct llcc_perfmon_private *llcc_priv;
 	struct llcc_drv_data *llcc_driv_data;
 	uint32_t val, offset;
+	unsigned int bank;
 
+	if (!pdev->dev.parent)
+		return -ENODEV;
 	llcc_driv_data = dev_get_drvdata(pdev->dev.parent);
 	if (!llcc_driv_data)
-		return -ENOMEM;
+		return -EPROBE_DEFER;
 
-	if (llcc_driv_data->regmaps == NULL || llcc_driv_data->bcast_regmap == NULL)
+	if (IS_ERR_OR_NULL(llcc_driv_data->regmaps) ||
+	    IS_ERR_OR_NULL(llcc_driv_data->bcast_regmap) ||
+	    !llcc_driv_data->num_banks || llcc_driv_data->num_banks > NUM_CHANNELS)
 		return -ENODEV;
+	for (bank = 0; bank < llcc_driv_data->num_banks; bank++)
+		if (IS_ERR_OR_NULL(llcc_driv_data->regmaps[bank]))
+			return -ENODEV;
 
 	llcc_priv = devm_kzalloc(&pdev->dev, sizeof(*llcc_priv), GFP_KERNEL);
 	if (llcc_priv == NULL)
@@ -2362,26 +2433,29 @@ static int llcc_perfmon_probe(struct platform_device *pdev)
 	llcc_priv->version = llcc_driv_data->version;
 
 	offset = LLCC_COMMON_STATUS0(llcc_priv->version);
-	llcc_bcast_read(llcc_priv, offset, &val);
+	result = llcc_bcast_read(llcc_priv, offset, &val);
+	if (result)
+		return result;
 	llcc_priv->num_mc = (val & NUM_MC_MASK) >> NUM_MC_SHIFT;
 	/* Setting to 1, as some platforms it read as 0 */
 	if (llcc_priv->num_mc == 0)
 		llcc_priv->num_mc = 1;
 
-	llcc_priv->clock = devm_clk_get(&pdev->dev, "qdss_clk");
-	if (IS_ERR_OR_NULL(llcc_priv->clock)) {
-		pr_warn("failed to get qdss clock node\n");
-		llcc_priv->clock = NULL;
+	/* Only clockless platforms may run without the QDSS provider. */
+	if (device_property_present(&pdev->dev, "clocks")) {
+		llcc_priv->clock = devm_clk_get(&pdev->dev, "qdss_clk");
+		if (IS_ERR(llcc_priv->clock))
+			return PTR_ERR(llcc_priv->clock);
+		if (!llcc_priv->clock)
+			return -ENODEV;
 	}
 
-	result = sysfs_create_group(&pdev->dev.kobj, &llcc_perfmon_group);
-	if (result) {
-		pr_err("Unable to create sysfs group\n");
+	offset = LLCC_COMMON_HW_INFO(llcc_priv->version);
+	result = llcc_bcast_read(llcc_priv, offset, &val);
+	if (result)
 		return result;
-	}
 
 	mutex_init(&llcc_priv->mutex);
-	platform_set_drvdata(pdev, llcc_priv);
 	llcc_register_event_port(llcc_priv, &feac_port_ops, EVENT_PORT_FEAC);
 	llcc_register_event_port(llcc_priv, &ferc_port_ops, EVENT_PORT_FERC);
 	llcc_register_event_port(llcc_priv, &fewc_port_ops, EVENT_PORT_FEWC);
@@ -2400,10 +2474,15 @@ static int llcc_perfmon_probe(struct platform_device *pdev)
 
 	hrtimer_init(&llcc_priv->hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	llcc_priv->hrtimer.function = llcc_perfmon_timer_handler;
-	llcc_priv->expires = 0;
-	llcc_priv->clock_enabled = false;
-	offset = LLCC_COMMON_HW_INFO(llcc_priv->version);
-	llcc_bcast_read(llcc_priv, offset, &val);
+	INIT_WORK(&llcc_priv->dump_work, llcc_perfmon_dump_work);
+	platform_set_drvdata(pdev, llcc_priv);
+	result = sysfs_create_group(&pdev->dev.kobj, &llcc_perfmon_group);
+	if (result) {
+		/* A partial group may have exposed attributes before rollback. */
+		llcc_perfmon_quiesce(pdev);
+		return result;
+	}
+
 	pr_info("Revision <%x.%x.%x>, %d MEMORY CNTRLRS connected with LLCC\n",
 			MAJOR_REV_NO(val), BRANCH_NO(val), MINOR_NO(val), llcc_priv->num_mc);
 
@@ -2412,14 +2491,9 @@ static int llcc_perfmon_probe(struct platform_device *pdev)
 
 static int llcc_perfmon_remove(struct platform_device *pdev)
 {
-	struct llcc_perfmon_private *llcc_priv = platform_get_drvdata(pdev);
-
-	while (hrtimer_active(&llcc_priv->hrtimer))
-		hrtimer_cancel(&llcc_priv->hrtimer);
-
-	mutex_destroy(&llcc_priv->mutex);
+	/* Drain sysfs users before stopping the timer and its deferred work. */
 	sysfs_remove_group(&pdev->dev.kobj, &llcc_perfmon_group);
-	platform_set_drvdata(pdev, NULL);
+	llcc_perfmon_quiesce(pdev);
 	return 0;
 }
 

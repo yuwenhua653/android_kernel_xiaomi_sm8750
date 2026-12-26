@@ -15,6 +15,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/remoteproc.h>
 #include <linux/completion.h>
 #include <linux/string.h>
 #include <linux/err.h>
@@ -104,6 +105,7 @@ struct sysmon_event_stats {
 };
 
 struct adspsleepmon_file {
+	u64 generation;
 	struct hlist_node hn;
 	spinlock_t hlock;
 	u32 b_connected;
@@ -254,19 +256,12 @@ struct sleepmon_tx_msg_t {
 	} fs;
 };
 
-struct sleepmon_request {
-	struct list_head node;
-	struct sleepmon_rx_msg_t msg;
-	bool busy;
-};
-
 struct adspsleepmon {
-	bool b_enable;
-	bool timer_event;
+	atomic_t events;
 	bool timer_pending;
 	bool suspend_event;
 	bool smem_init_done;
-	bool suspend_init_done;
+	struct mutex smem_lock;
 	bool b_panic_lpm;
 	bool b_panic_lpi;
 	bool b_config_panic_lpm;
@@ -275,7 +270,7 @@ struct adspsleepmon {
 	bool b_config_adsp_panic_lpi;
 	bool b_config_adsp_panic_lpm_overall;
 	bool b_config_adsp_ssr_enable;
-	bool b_rpmsg_register;
+	bool recovery_pending;
 	u32 lpm_wait_time;
 	u32 lpi_wait_time;
 	u32 lpm_wait_time_overall;
@@ -286,7 +281,7 @@ struct adspsleepmon {
 	u32 adsp_version;
 	struct rpmsg_device *rpmsgdev;
 	struct mutex lock;
-	struct cdev cdev;
+	struct cdev *cdev;
 	struct class *class;
 	dev_t devno;
 	struct device *dev;
@@ -301,7 +296,9 @@ struct adspsleepmon {
 	struct sleep_stats *lpi_stats;
 	struct dsppm_stats *dsppm_stats;
 	struct sysmon_event_stats *sysmon_event_stats;
-	struct sleepmon_qdsppm_clients dsppm_clients;
+	struct mutex query_lock;
+	spinlock_t reply_lock;
+	struct sleepmon_qdsppm_clients *reply;
 	struct dentry *debugfs_dir;
 	struct dentry *debugfs_panic_file;
 	struct dentry *debugfs_master_stats;
@@ -316,27 +313,45 @@ struct adspsleepmon {
 	bool ssr_requested;
 };
 
+/* The UAPI exposes one monitor. Keep open files from an old binding
+ * separate from the next probe, including during partial initialization.
+ */
+static DEFINE_MUTEX(sleepmon_binding);
+static DECLARE_RWSEM(sleepmon_access);
+static bool sleepmon_bound;
+static bool sleepmon_ready;
+static u64 sleepmon_generation;
 static struct adspsleepmon g_adspsleepmon;
-static void adspsleepmon_timer_cb(struct timer_list *unused);
-static DEFINE_TIMER(adspsleep_timer, adspsleepmon_timer_cb);
+
+#define SLEEPMON_EVENT_TIMER BIT(0)
+#define SLEEPMON_EVENT_RESUME BIT(1)
+#define SLEEPMON_EVENT_BOOT BIT(2)
+#define SLEEPMON_EVENT_SSR BIT(3)
+static struct timer_list adspsleep_timer;
 static DECLARE_WAIT_QUEUE_HEAD(adspsleepmon_wq);
+
+static void sleepmon_signal(int event)
+{
+	atomic_or(event, &g_adspsleepmon.events);
+	wake_up_interruptible(&adspsleepmon_wq);
+}
 
 static int sleepmon_get_dsppm_client_stats(void)
 {
 	int result = -EINVAL;
-	struct sleepmon_tx_msg_t rpmsg;
+	struct sleepmon_tx_msg_t rpmsg = {};
 
 	mutex_lock(&g_adspsleepmon.rpmsg_dev_lock);
-	if (g_adspsleepmon.rpmsgdev && g_adspsleepmon.adsp_version > 0) {
+	if (g_adspsleepmon.rpmsgdev && READ_ONCE(g_adspsleepmon.adsp_version) > 0) {
 		rpmsg.adsp_ver_info = SLEEPMON_ADSP_GLINK_VERSION;
 		rpmsg.feature_id = SLEEPMON_DSPPM_FEATURE_INFO;
 		rpmsg.fs.dsppm_client_signal = true;
 		rpmsg.size = sizeof(rpmsg);
-		result = rpmsg_send(g_adspsleepmon.rpmsgdev->ept,
+		result = rpmsg_trysend(g_adspsleepmon.rpmsgdev->ept,
 				&rpmsg,
 				sizeof(rpmsg));
 		if (result)
-			pr_err("DSPPM client signal send failed :%u\n", result);
+			pr_err("DSPPM client signal send failed: %d\n", result);
 	}
 	mutex_unlock(&g_adspsleepmon.rpmsg_dev_lock);
 
@@ -346,58 +361,51 @@ static int sleepmon_get_dsppm_client_stats(void)
 
 static int sleepmon_send_ssr_command(void)
 {
-	int result = -EINVAL;
-	struct sleepmon_tx_msg_t rpmsg;
+	struct adspsleepmon *me = &g_adspsleepmon;
+	struct rproc *rproc = me->adsp_rproc;
+	struct sleepmon_tx_msg_t msg = {
+		.size = sizeof(msg),
+		.adsp_ver_info = SLEEPMON_ADSP_GLINK_VERSION,
+		.feature_id = SLEEPMON_SEND_SSR_COMMAND,
+		.fs.send_ssr_command = 1,
+	};
+	int ret = -ENODEV;
 
-	mutex_lock(&g_adspsleepmon.rpmsg_dev_lock);
-	if (g_adspsleepmon.rpmsgdev && g_adspsleepmon.adsp_version > 1) {
-
-		if (g_adspsleepmon.b_config_adsp_ssr_enable) {
-			if (g_adspsleepmon.adsp_rproc) {
-				pr_info("Setting recovery flag for ADSP SSR\n");
-				qcom_rproc_update_recovery_status(g_adspsleepmon.adsp_rproc,
-								  true, true);
-			} else {
-				pr_info("Couldn't find rproc handle for ADSP\n");
-			}
-		}
-
-		g_adspsleepmon.ssr_requested = true;
-		rpmsg.adsp_ver_info = SLEEPMON_ADSP_GLINK_VERSION;
-		rpmsg.feature_id = SLEEPMON_SEND_SSR_COMMAND;
-		rpmsg.fs.send_ssr_command = 1;
-		rpmsg.size = sizeof(rpmsg);
-		result = rpmsg_send(g_adspsleepmon.rpmsgdev->ept,
-				&rpmsg,
-				sizeof(rpmsg));
-
-		if (result) {
-			pr_err("Send SSR command failed\n");
-			if (g_adspsleepmon.b_config_adsp_ssr_enable) {
-				if (g_adspsleepmon.adsp_rproc) {
-					pr_info("Resetting recovery flag for ADSP SSR\n");
-					qcom_rproc_update_recovery_status(
-							g_adspsleepmon.adsp_rproc, false, true);
-					g_adspsleepmon.ssr_requested = false;
-				}
-			}
-
-		}
-	} else {
-		pr_err("ADSP version doesn't support panic\n");
+	/* SSR notification runs under rproc->lock. Never take it under
+	 * rpmsg_dev_lock or while handling the receive callback.
+	 */
+	if (rproc)
+		mutex_lock(&rproc->lock);
+	mutex_lock(&me->rpmsg_dev_lock);
+	if (!me->rpmsgdev || READ_ONCE(me->adsp_version) <= 1)
+		goto out;
+	if (me->ssr_requested) {
+		ret = -EBUSY;
+		goto out;
 	}
-	mutex_unlock(&g_adspsleepmon.rpmsg_dev_lock);
-
-	return result;
+	if (rproc && me->b_config_adsp_ssr_enable) {
+		qcom_rproc_update_recovery_status(rproc, true, false);
+		me->ssr_requested = true;
+	}
+	ret = rpmsg_send(me->rpmsgdev->ept, &msg, sizeof(msg));
+	if (ret && me->ssr_requested) {
+		qcom_rproc_update_recovery_status(rproc, false, false);
+		me->ssr_requested = false;
+	}
+out:
+	mutex_unlock(&me->rpmsg_dev_lock);
+	if (rproc)
+		mutex_unlock(&rproc->lock);
+	return ret;
 }
 
 static int sleepmon_send_lpi_issue_command(void)
 {
 	int result = -EINVAL;
-	struct sleepmon_tx_msg_t rpmsg;
+	struct sleepmon_tx_msg_t rpmsg = {};
 
 	mutex_lock(&g_adspsleepmon.rpmsg_dev_lock);
-	if (g_adspsleepmon.rpmsgdev && g_adspsleepmon.adsp_version > 1) {
+	if (g_adspsleepmon.rpmsgdev && READ_ONCE(g_adspsleepmon.adsp_version) > 1) {
 		rpmsg.adsp_ver_info = SLEEPMON_ADSP_GLINK_VERSION;
 		rpmsg.feature_id = SLEEPMON_LPI_ISSUE_FEATURE_INFO;
 		rpmsg.fs.sleepmon_lpi_detect.lpi_issue_detect = 1;
@@ -424,210 +432,161 @@ static int sleepmon_send_lpi_issue_command(void)
 	return result;
 }
 
+static bool sleepmon_smem_ready(void)
+{
+	/* Pair with the release in adspsleepmon_smem_init() before using any stats. */
+	return smp_load_acquire(&g_adspsleepmon.smem_init_done);
+}
+
 static int adspsleepmon_suspend_notify(struct notifier_block *nb,
 							unsigned long mode, void *_unused)
 {
-	switch (mode) {
-	case PM_POST_SUSPEND:
-	{
-		/*
-		 * Resume notification (previously in suspend)
-		 * TODO
-		 * Not acquiring mutex here, see if it is needed!
-		 */
-		pr_info("PM_POST_SUSPEND\n");
-		if (!g_adspsleepmon.audio_stats.num_sessions ||
-			(g_adspsleepmon.audio_stats.num_sessions ==
-				g_adspsleepmon.audio_stats.num_lpi_sessions)) {
-			g_adspsleepmon.suspend_event = true;
-			wake_up_interruptible(&adspsleepmon_wq);
-		}
-		break;
-	}
-	default:
-		/*
-		 * Not handling other PM states, just return
-		 */
-		break;
-	}
-
-	return 0;
+	if (mode == PM_POST_SUSPEND && sleepmon_smem_ready())
+		sleepmon_signal(SLEEPMON_EVENT_RESUME);
+	return NOTIFY_OK;
 }
 
 static struct notifier_block adsp_sleepmon_pm_nb = {
 	.notifier_call = adspsleepmon_suspend_notify,
 };
 
-static void update_sysmon_event_stats_ptr(void *stats, size_t size)
+/* SysMon sizes include the header. Unknown records must make progress. */
+static struct sysmon_event_stats *sleepmon_find_events(void *stats, size_t size)
 {
-	u32 feature_size, feature_id, version;
+	u32 header;
+	size_t span;
 
-	g_adspsleepmon.sysmon_event_stats = NULL;
-	feature_id = *(u32 *)stats;
-	version = feature_id & 0xFFFF;
-	feature_size = (feature_id >> 16) & 0xFFF;
-	feature_id = feature_id >> 28;
-
-	while (size >= feature_size) {
-		switch (feature_id) {
-		case ADSPSLEEPMON_SYSMONSTATS_EVENTS_FEATURE_ID:
-			g_adspsleepmon.sysmon_event_stats =
-					(struct sysmon_event_stats *)(stats + sizeof(u32));
-			size = 0;
-		break;
-
-		default:
-			/*
-			 * Unrecognized, feature, jump through to the next
-			 */
-			stats = stats + feature_size;
-			if (size >= feature_size)
-				size = size - feature_size;
-			feature_id = *(u32 *)stats;
-			feature_size = (feature_id >> 16) & 0xFFF;
-			feature_id = feature_id >> 28;
-			version = feature_id & 0xFFFF;
-		break;
+	if (!stats || !IS_ALIGNED((unsigned long)stats, sizeof(u32)))
+		return NULL;
+	while (size >= sizeof(header)) {
+		header = READ_ONCE(*(u32 *)stats);
+		span = (header >> 16) & 0xfff;
+		if (span < sizeof(header) || span > size || !IS_ALIGNED(span, sizeof(u32)))
+			return NULL;
+		if (header >> 28 == ADSPSLEEPMON_SYSMONSTATS_EVENTS_FEATURE_ID) {
+			if (span - sizeof(header) < sizeof(struct sysmon_event_stats))
+				return NULL;
+			return stats + sizeof(header);
 		}
+		stats += span;
+		size -= span;
 	}
+	return NULL;
+}
+
+static void *sleepmon_smem(unsigned int id, size_t minimum, size_t *size)
+{
+	void *p = qcom_smem_get(ADSPSLEEPMON_SMEM_ADSP_PID, id, size);
+
+	if (IS_ERR(p))
+		return p;
+	if (!p || *size < minimum)
+		return ERR_PTR(-EINVAL);
+	return p;
 }
 
 static int adspsleepmon_smem_init(void)
 {
+	struct adspsleepmon *me = &g_adspsleepmon;
+	struct sleep_stats *lpi, *lpm;
+	struct dsppm_stats *dsppm;
+	struct sysmon_event_stats *events;
+	void *sysmon;
 	size_t size;
-	void *stats = NULL;
+	int ret = 0;
 
-	g_adspsleepmon.lpm_stats = qcom_smem_get(
-						ADSPSLEEPMON_SMEM_ADSP_PID,
-						ADSPSLEEPMON_SLEEPSTATS_ADSP_SMEM_ID,
-						&size);
-
-	if (IS_ERR_OR_NULL(g_adspsleepmon.lpm_stats) ||
-		(sizeof(struct sleep_stats) > size)) {
-		pr_err("Failed to get sleep stats from SMEM for ADSP: %ld, size: %lu\n",
-				PTR_ERR(g_adspsleepmon.lpm_stats), size);
-		return -ENOMEM;
+	mutex_lock(&me->smem_lock);
+	if (me->smem_init_done)
+		goto out;
+	lpm = sleepmon_smem(ADSPSLEEPMON_SLEEPSTATS_ADSP_SMEM_ID, sizeof(*lpm), &size);
+	if (IS_ERR(lpm)) {
+		ret = PTR_ERR(lpm);
+		goto out;
+	}
+	lpi = sleepmon_smem(ADSPSLEEPMON_SLEEPSTATS_ADSP_LPI_SMEM_ID, sizeof(*lpi), &size);
+	if (IS_ERR(lpi)) {
+		ret = PTR_ERR(lpi);
+		goto out;
+	}
+	dsppm = sleepmon_smem(ADSPSLEEPMON_DSPPMSTATS_SMEM_ID, sizeof(*dsppm), &size);
+	if (IS_ERR(dsppm)) {
+		ret = PTR_ERR(dsppm);
+		goto out;
+	}
+	sysmon = sleepmon_smem(ADSPSLEEPMON_SYSMONSTATS_SMEM_ID, sizeof(u32), &size);
+	if (IS_ERR(sysmon)) {
+		ret = PTR_ERR(sysmon);
+		goto out;
+	}
+	events = sleepmon_find_events(sysmon, size);
+	if (!events) {
+		ret = -EINVAL;
+		goto out;
 	}
 
-	g_adspsleepmon.lpi_stats = qcom_smem_get(
-						ADSPSLEEPMON_SMEM_ADSP_PID,
-						ADSPSLEEPMON_SLEEPSTATS_ADSP_LPI_SMEM_ID,
-						&size);
+	/* A partially initialized set must never reach readers or the worker. */
+	me->lpm_stats = lpm;
+	me->lpi_stats = lpi;
+	me->dsppm_stats = dsppm;
+	me->sysmon_event_stats = events;
+	memcpy(&me->backup_lpm_stats, lpm, sizeof(*lpm));
+	me->backup_lpm_timestamp = __arch_counter_get_cntvct();
+	/* Publish all four pointers and the initial baseline together. */
+	smp_store_release(&me->smem_init_done, true);
+out:
+	mutex_unlock(&me->smem_lock);
+	return ret;
+}
 
-	if (IS_ERR_OR_NULL(g_adspsleepmon.lpi_stats) ||
-		(sizeof(struct sleep_stats) > size)) {
-		pr_err("Failed to get LPI sleep stats from SMEM for ADSP: %ld, size: %lu\n",
-				PTR_ERR(g_adspsleepmon.lpi_stats), size);
-		return -ENOMEM;
+static void sleepmon_finish_reply(const struct sleepmon_qdsppm_clients *data)
+{
+	struct adspsleepmon *me = &g_adspsleepmon;
+	unsigned long flags;
+
+	spin_lock_irqsave(&me->reply_lock, flags);
+	if (me->reply) {
+		if (data)
+			*me->reply = *data;
+		else
+			me->reply->result = U8_MAX;
+		me->reply = NULL;
+		complete(&me->sem);
 	}
-
-	g_adspsleepmon.dsppm_stats = qcom_smem_get(
-						   ADSPSLEEPMON_SMEM_ADSP_PID,
-						ADSPSLEEPMON_DSPPMSTATS_SMEM_ID,
-						&size);
-
-	if (IS_ERR_OR_NULL(g_adspsleepmon.dsppm_stats) ||
-		(sizeof(struct dsppm_stats) > size)) {
-		pr_err("Failed to get DSPPM stats from SMEM for ADSP: %ld, size: %lu\n",
-				PTR_ERR(g_adspsleepmon.dsppm_stats), size);
-		return -ENOMEM;
-	}
-
-	stats = qcom_smem_get(ADSPSLEEPMON_SMEM_ADSP_PID,
-						ADSPSLEEPMON_SYSMONSTATS_SMEM_ID,
-						&size);
-
-	if (IS_ERR_OR_NULL(stats) || !size) {
-		pr_err("Failed to get SysMon stats from SMEM for ADSP: %ld, size: %lu\n",
-				PTR_ERR(stats), size);
-		return -ENOMEM;
-	}
-
-	update_sysmon_event_stats_ptr(stats, size);
-
-	if (IS_ERR_OR_NULL(g_adspsleepmon.sysmon_event_stats)) {
-		pr_err("Failed to get SysMon event stats from SMEM for ADSP\n");
-		return -ENOMEM;
-	}
-
-	/*
-	 * Register for Resume notifications
-	 */
-	if (!g_adspsleepmon.suspend_init_done) {
-		register_pm_notifier(&adsp_sleepmon_pm_nb);
-		g_adspsleepmon.suspend_init_done = true;
-	}
-
-	g_adspsleepmon.smem_init_done = true;
-
-	return 0;
+	spin_unlock_irqrestore(&me->reply_lock, flags);
 }
 
 static int sleepmon_rpmsg_callback(struct rpmsg_device *dev, void *data,
 		int len, void *priv, u32 addr)
 {
-	struct sleepmon_rx_msg_t *msg = (struct sleepmon_rx_msg_t *)data;
+	const struct sleepmon_rx_msg_t *msg = data;
 
-	if (!data || (len < sizeof(*msg))) {
-		dev_err(&dev->dev,
-		"Invalid message in rpmsg callback, length: %d, expected: %lu\n",
-				len, sizeof(*msg));
+	if (!data || len < (int)sizeof(*msg))
 		return -EINVAL;
-	}
 
-	if (msg->feature_id == SLEEPMON_ADSP_FEATURE_INFO) {
-		g_adspsleepmon.adsp_version = msg->ver_info;
-		pr_info("Received ADSP version 0x%x\n",
-			g_adspsleepmon.adsp_version);
-
-		/*
-		 * ADSP is booting up, time to initialize
-		 * number of sessions params and delete
-		 * any pending timer. Also backup LPM
-		 * stats.
-		 */
-
-		if (!g_adspsleepmon.smem_init_done)
-			return 0;
-
-		g_adspsleepmon.audio_stats.num_sessions = 0;
-		g_adspsleepmon.audio_stats.num_lpi_sessions = 0;
-
-		del_timer(&adspsleep_timer);
-		g_adspsleepmon.timer_pending = false;
-		g_adspsleepmon.accumulated_duration = 0;
-		g_adspsleepmon.accumulated_resumes = 0;
-
-		memcpy(&g_adspsleepmon.backup_lpm_stats,
-			g_adspsleepmon.lpm_stats,
-			sizeof(struct sleep_stats));
-
-		g_adspsleepmon.backup_lpm_timestamp = __arch_counter_get_cntvct();
-	}
-
-	if (msg->feature_id == SLEEPMON_DSPPM_FEATURE_INFO) {
-		g_adspsleepmon.dsppm_clients.result = 0;
-		g_adspsleepmon.dsppm_clients = msg->featureStruct.dsppm_clients;
-		complete(&g_adspsleepmon.sem);
-		pr_debug("Received DSPPM data version: 0x%x\n",
-			msg->ver_info);
-	}
-
-	if (msg->feature_id == SLEEPMON_RECEIVE_PANIC_COMMAND) {
-		if (g_adspsleepmon.b_panic_lpi) {
-			pr_err("ADSP LPI issue detected: Triggering panic\n");
+	switch (msg->feature_id) {
+	case SLEEPMON_ADSP_FEATURE_INFO:
+		WRITE_ONCE(g_adspsleepmon.adsp_version, msg->ver_info);
+		sleepmon_signal(SLEEPMON_EVENT_BOOT);
+		break;
+	case SLEEPMON_DSPPM_FEATURE_INFO:
+		if (msg->featureStruct.dsppm_clients.num_clients >
+		    ARRAY_SIZE(msg->featureStruct.dsppm_clients.clients))
+			return -EINVAL;
+		sleepmon_finish_reply(&msg->featureStruct.dsppm_clients);
+		break;
+	case SLEEPMON_RECEIVE_PANIC_COMMAND:
+		if (READ_ONCE(g_adspsleepmon.b_panic_lpi))
 			panic("ADSP_SLEEPMON: ADSP LPI issue detected");
-		} else if (g_adspsleepmon.b_config_adsp_panic_lpi) {
-			sleepmon_send_ssr_command();
-		}
-	}
-
-	if (msg->feature_id == SLEEPMON_RECEIVE_USLEEP_CLIENTS) {
-		pr_info("USleep_NPA_Client :%s, Client_request :%x\n",
+		else if (READ_ONCE(g_adspsleepmon.b_config_adsp_panic_lpi))
+			sleepmon_signal(SLEEPMON_EVENT_SSR);
+		break;
+	case SLEEPMON_RECEIVE_USLEEP_CLIENTS:
+		pr_info("USleep_NPA_Client :%.*s, Client_request :%x\n",
+			(int)sizeof(msg->featureStruct.sleepmon_usleep_npa.clientname),
 			msg->featureStruct.sleepmon_usleep_npa.clientname,
-				msg->featureStruct.sleepmon_usleep_npa.request);
+			msg->featureStruct.sleepmon_usleep_npa.request);
+		break;
 	}
-
 	return 0;
 }
 
@@ -690,7 +649,7 @@ static int debugfs_adsp_panic_state_read(void *data, u64 *val)
 static int debugfs_adsp_panic_state_write(void *data, u64 val)
 {
 	if (!g_adspsleepmon.rpmsgdev ||
-			g_adspsleepmon.adsp_version <= 1) {
+			READ_ONCE(g_adspsleepmon.adsp_version) <= 1) {
 		pr_err("ADSP version doesn't support panic\n");
 		return -EINVAL;
 	}
@@ -740,7 +699,7 @@ static int read_adsp_panic_state_show(struct seq_file *s, void *d)
 			(g_adspsleepmon.b_config_adsp_ssr_enable << 3);
 
 	if (!g_adspsleepmon.rpmsgdev ||
-			g_adspsleepmon.adsp_version <= 1) {
+			READ_ONCE(g_adspsleepmon.adsp_version) <= 1) {
 		seq_puts(s, "\nADSP version doesn't support panic\n");
 		return 0;
 	}
@@ -766,59 +725,89 @@ static int read_adsp_panic_state_show(struct seq_file *s, void *d)
 }
 DEFINE_SHOW_ATTRIBUTE(read_adsp_panic_state);
 
-static void print_complete_dsppm_info(void)
+static void print_complete_dsppm_info(const struct sleepmon_qdsppm_clients *reply)
 {
 	int i;
 
-	if (g_adspsleepmon.dsppm_clients.result ==
+	if (reply->result ==
 			DSPPM_CLIENT_DATA_FETCH_SUCCESS) {
 		pr_err("TS:0x%llX,AC:%u,TMIPS:%u,TMPPS:%u,QCLK:%u,KF:%u,DDRAB:%llu,DDRIB:%llu,SNOCAB:%llu,SNOCIB:%llu,AL:%u,SL:%u,AHBE:%u,AHBI:%u,ASL:%u\n",
-		g_adspsleepmon.dsppm_clients.timestamp, g_adspsleepmon.dsppm_clients.num_clients,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_mips.mips,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_mips.mpps,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_mips.clock,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_mips.kfactor,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_bw.adsp_ddr_ab,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_bw.adsp_ddr_ib,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_bw.snoc_ddr_ab,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_bw.snoc_ddr_ib,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_bw.ddr_latency,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_bw.snoc_latency,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_ahb.ahbe_hz,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_ahb.ahbi_hz,
-		g_adspsleepmon.dsppm_clients.agg_data.agg_latency);
+		reply->timestamp, reply->num_clients,
+		reply->agg_data.agg_mips.mips,
+		reply->agg_data.agg_mips.mpps,
+		reply->agg_data.agg_mips.clock,
+		reply->agg_data.agg_mips.kfactor,
+		reply->agg_data.agg_bw.adsp_ddr_ab,
+		reply->agg_data.agg_bw.adsp_ddr_ib,
+		reply->agg_data.agg_bw.snoc_ddr_ab,
+		reply->agg_data.agg_bw.snoc_ddr_ib,
+		reply->agg_data.agg_bw.ddr_latency,
+		reply->agg_data.agg_bw.snoc_latency,
+		reply->agg_data.agg_ahb.ahbe_hz,
+		reply->agg_data.agg_ahb.ahbi_hz,
+		reply->agg_data.agg_latency);
 
-		for (i = 0; i < g_adspsleepmon.dsppm_clients.num_clients; i++) {
-			pr_err("%u:N:%s,ID:%u,RTS:%llX,TMIPS:%u,MIPSPT:%u,TMPPS:%u,ADSPFCLK:%u,BPS:%llu,UP:%u,SL:%u,POW:%u,PD:%s,ISP:%u\n",
-			i, g_adspsleepmon.dsppm_clients.clients[i].clientname,
-			g_adspsleepmon.dsppm_clients.clients[i].clientid,
-			g_adspsleepmon.dsppm_clients.clients[i].timestamp,
-			g_adspsleepmon.dsppm_clients.clients[i].mips.total,
-			g_adspsleepmon.dsppm_clients.clients[i].mips.per_thread,
-			g_adspsleepmon.dsppm_clients.clients[i].mpps.total,
-			g_adspsleepmon.dsppm_clients.clients[i].mpps.floor_clock,
-			g_adspsleepmon.dsppm_clients.clients[i].bw.bytes_persec,
-			g_adspsleepmon.dsppm_clients.clients[i].bw.usage_percentage,
-			g_adspsleepmon.dsppm_clients.clients[i].sleeplatency,
-			g_adspsleepmon.dsppm_clients.clients[i].poweron,
-			g_adspsleepmon.dsppm_clients.clients[i].process,
-			g_adspsleepmon.dsppm_clients.clients[i].islandparticipation.islandopt);
+		for (i = 0; i < reply->num_clients; i++) {
+			pr_err("%u:N:%.*s,ID:%u,RTS:%llX,TMIPS:%u,MIPSPT:%u,TMPPS:%u,ADSPFCLK:%u,BPS:%llu,UP:%u,SL:%u,POW:%u,PD:%.*s,ISP:%u\n",
+			i, QDSPPM_CLIENT_NAME_SIZE_SLEEPMON, reply->clients[i].clientname,
+			reply->clients[i].clientid,
+			reply->clients[i].timestamp,
+			reply->clients[i].mips.total,
+			reply->clients[i].mips.per_thread,
+			reply->clients[i].mpps.total,
+			reply->clients[i].mpps.floor_clock,
+			reply->clients[i].bw.bytes_persec,
+			reply->clients[i].bw.usage_percentage,
+			reply->clients[i].sleeplatency,
+			reply->clients[i].poweron,
+			SLEEPMON_PROCESS_NAME_SIZE, reply->clients[i].process,
+			reply->clients[i].islandparticipation.islandopt);
 		}
-	} else if (g_adspsleepmon.dsppm_clients.result ==
+	} else if (reply->result ==
 			DSPPM_CLIENT_DATA_FAILED_ONGOING_COHERENT)
 		pr_err("DSPPM fetch from DSP failed: Ongoing coherent DSPPM data read\n");
-	else if (g_adspsleepmon.dsppm_clients.result ==
+	else if (reply->result ==
 			DSPPM_CLIENT_DATA_FAILED_DSPPM_RETURNED_NULL)
 		pr_err("DSPPM fetch from DSP failed: QDSPPM returned NULL\n");
 	else
 		pr_err("DSPPM fetch from DSP failed: result = %d\n",
-				g_adspsleepmon.dsppm_clients.result);
+				reply->result);
 }
 
-int adsp_sleepmon_log_master_stats(u32 mask)
+/* The protocol carries no request ID. Only one caller may own the slot. */
+static void sleepmon_get_dsppm_clients(void)
+{
+	struct adspsleepmon *me = &g_adspsleepmon;
+	struct sleepmon_qdsppm_clients *reply;
+	unsigned long flags;
+	bool valid;
+
+	if (!READ_ONCE(me->adsp_version))
+		return;
+	mutex_lock(&me->query_lock);
+	reply = kzalloc(sizeof(*reply), GFP_KERNEL);
+	if (!reply)
+		goto out;
+	spin_lock_irqsave(&me->reply_lock, flags);
+	reinit_completion(&me->sem);
+	me->reply = reply;
+	spin_unlock_irqrestore(&me->reply_lock, flags);
+
+	valid = !sleepmon_get_dsppm_client_stats() &&
+		wait_for_completion_timeout(&me->sem, WAIT_FOR_DSPPM_CLIENTDATA_TIMEOUT);
+	spin_lock_irqsave(&me->reply_lock, flags);
+	me->reply = NULL;
+	spin_unlock_irqrestore(&me->reply_lock, flags);
+	if (valid && reply->result != U8_MAX)
+		print_complete_dsppm_info(reply);
+	kfree(reply);
+out:
+	mutex_unlock(&me->query_lock);
+}
+
+static int sleepmon_log_stats(u32 mask)
 {
 	u64 accumulated;
-	int result;
 
 	mask = mask & 0x7;
 	if (!mask) {
@@ -863,14 +852,7 @@ int adsp_sleepmon_log_master_stats(u32 mask)
 						g_adspsleepmon.dsppm_stats->pd[i].num_active);
 			}
 
-			if (g_adspsleepmon.adsp_version) {
-				result = sleepmon_get_dsppm_client_stats();
-
-				if (!result) {
-					wait_for_completion(&g_adspsleepmon.sem);
-					print_complete_dsppm_info();
-				}
-			}
+			sleepmon_get_dsppm_clients();
 		} else {
 			pr_err("Dsppm Stats are not available\n");
 		}
@@ -919,23 +901,26 @@ int adsp_sleepmon_log_master_stats(u32 mask)
 
 	return 0;
 }
+int adsp_sleepmon_log_master_stats(u32 mask)
+{
+	int ret = -ENODEV;
+
+	down_read(&sleepmon_access);
+	if (sleepmon_ready && sleepmon_smem_ready())
+		ret = sleepmon_log_stats(mask);
+	up_read(&sleepmon_access);
+	return ret;
+}
 EXPORT_SYMBOL_GPL(adsp_sleepmon_log_master_stats);
 
 static int master_stats_show(struct seq_file *s, void *d)
 {
-	int i = 0;
+	int i;
 	u64 accumulated;
-	int result;
 
-	if (g_adspsleepmon.adsp_version) {
-		result = sleepmon_get_dsppm_client_stats();
-
-		if (!result) {
-
-			wait_for_completion(&g_adspsleepmon.sem);
-			print_complete_dsppm_info();
-		}
-	}
+	if (!sleepmon_smem_ready())
+		return -ENODEV;
+	sleepmon_get_dsppm_clients();
 	if (g_adspsleepmon.sysmon_event_stats) {
 		seq_puts(s, "\nsysMon stats:\n\n");
 		seq_printf(s, "Core clock(KHz): %d\n",
@@ -962,7 +947,7 @@ static int master_stats_show(struct seq_file *s, void *d)
 					g_adspsleepmon.dsppm_stats->latency_us : U32_MAX);
 		seq_printf(s, "Timestamp: %u\n", g_adspsleepmon.dsppm_stats->timestamp);
 
-		for (; i < ADSPSLEEPMON_DSPPMSTATS_NUMPD; i++) {
+		for (i = 0; i < ADSPSLEEPMON_DSPPMSTATS_NUMPD; i++) {
 			seq_printf(s, "Pid: %d, Num active clients: %d\n",
 						g_adspsleepmon.dsppm_stats->pd[i].pid,
 						g_adspsleepmon.dsppm_stats->pd[i].num_active);
@@ -1014,26 +999,7 @@ static void adspsleepmon_timer_cb(struct timer_list *unused)
 	/*
 	 * Configured timer has fired, wakeup the kernel thread
 	 */
-	g_adspsleepmon.timer_event = true;
-	wake_up_interruptible(&adspsleepmon_wq);
-}
-
-static void sleepmon_get_dsppm_clients(void)
-{
-	int result = 0;
-
-	if (g_adspsleepmon.adsp_version) {
-		result = sleepmon_get_dsppm_client_stats();
-
-		if (!result) {
-			if (!wait_for_completion_timeout(&g_adspsleepmon.sem,
-						WAIT_FOR_DSPPM_CLIENTDATA_TIMEOUT)) {
-				pr_err("timeout waiting for completion\n");
-			}
-			print_complete_dsppm_info();
-		} else
-			pr_err("sleepmon_get_dsppm_client_stats failed with result: %u\n", result);
-	}
+	sleepmon_signal(SLEEPMON_EVENT_TIMER);
 }
 
 static bool sleepmon_is_audio_active(struct dsppm_stats *curr_dsppm_stats)
@@ -1236,37 +1202,41 @@ static void sleepmon_lpi_exception_check(u64 curr_timestamp, u64 elapsed_time)
 
 static int adspsleepmon_worker(void *data)
 {
+	struct adspsleepmon *me = &g_adspsleepmon;
 	u64 curr_timestamp, elapsed_time;
-	int result = 0;
+	int events, ret;
 
 	while (!kthread_should_stop()) {
-		result = wait_event_interruptible(adspsleepmon_wq,
-					(kthread_should_stop() ||
-					g_adspsleepmon.timer_event ||
-					g_adspsleepmon.suspend_event));
-
+		ret = wait_event_interruptible(adspsleepmon_wq,
+				kthread_should_stop() || atomic_read(&me->events));
 		if (kthread_should_stop())
 			break;
-
-		if (result)
+		if (ret)
+			continue;
+		events = atomic_xchg(&me->events, 0);
+		if ((events & SLEEPMON_EVENT_SSR) && !(events & SLEEPMON_EVENT_BOOT))
+			sleepmon_send_ssr_command();
+		if (!sleepmon_smem_ready())
 			continue;
 
-
-		pr_info("timer_event = %d,suspend_event = %d\n",
-				g_adspsleepmon.timer_event,
-				g_adspsleepmon.suspend_event);
-
-		/*
-		 * Handle timer event.
-		 * 2 cases:
-		 * - There is no active use case on ADSP, we
-		 *   are expecting it to be in power collapse
-		 * - There is an active LPI use case on ADSP,
-		 *   we are expecting it to be in LPI.
-		 *
-		 * Critical section start
-		 */
-		mutex_lock(&g_adspsleepmon.lock);
+		mutex_lock(&me->lock);
+		if (events & SLEEPMON_EVENT_BOOT) {
+			del_timer_sync(&adspsleep_timer);
+			me->timer_pending = false;
+			me->audio_stats.num_sessions = 0;
+			me->audio_stats.num_lpi_sessions = 0;
+			me->accumulated_duration = 0;
+			me->accumulated_resumes = 0;
+			memcpy(&me->backup_lpm_stats, me->lpm_stats, sizeof(*me->lpm_stats));
+			me->backup_lpm_timestamp = __arch_counter_get_cntvct();
+			mutex_unlock(&me->lock);
+			continue;
+		}
+		if (!(events & (SLEEPMON_EVENT_RESUME | SLEEPMON_EVENT_TIMER))) {
+			mutex_unlock(&me->lock);
+			continue;
+		}
+		me->suspend_event = !!(events & SLEEPMON_EVENT_RESUME);
 
 		if (!g_adspsleepmon.audio_stats.num_sessions) {
 
@@ -1314,13 +1284,9 @@ static int adspsleepmon_worker(void *data)
 			sleepmon_lpi_exception_check(curr_timestamp, elapsed_time);
 		}
 TIME_NOT_ELAPSED:
-		if (g_adspsleepmon.timer_event) {
-			g_adspsleepmon.timer_event = false;
-			g_adspsleepmon.timer_pending = false;
-		}
-
-		g_adspsleepmon.suspend_event = false;
-
+		if ((events & SLEEPMON_EVENT_TIMER) && !timer_pending(&adspsleep_timer))
+			me->timer_pending = false;
+		me->suspend_event = false;
 		mutex_unlock(&g_adspsleepmon.lock);
 	}
 
@@ -1329,37 +1295,30 @@ TIME_NOT_ELAPSED:
 
 static int adspsleepmon_device_open(struct inode *inode, struct file *fp)
 {
-	struct adspsleepmon_file *fl = NULL;
+	struct adspsleepmon_file *fl;
+	int ret = -ENODEV;
 
-	/*
-	 * Check if SMEM side needs initialization
-	 */
-	if (!g_adspsleepmon.smem_init_done)
-		adspsleepmon_smem_init();
-
-	if (!g_adspsleepmon.smem_init_done)
-		return -ENODEV;
-
-	/*
-	 * Check for device minor and return error if not matching
-	 * May need to allocate (kzalloc) based on requirement and update
-	 * fp->private_data.
-	 */
-
+	down_read(&sleepmon_access);
+	if (!sleepmon_ready || inode->i_cdev != g_adspsleepmon.cdev)
+		goto out;
+	ret = adspsleepmon_smem_init();
+	if (ret)
+		goto out;
 	fl = kzalloc(sizeof(*fl), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(fl))
-		return -ENOMEM;
-
+	if (!fl) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	INIT_HLIST_NODE(&fl->hn);
-	fl->num_sessions = 0;
-	fl->num_lpi_sessions = 0;
-	fl->b_connected = 0;
 	spin_lock_init(&fl->hlock);
+	fl->generation = sleepmon_generation;
 	fp->private_data = fl;
-	return 0;
+out:
+	up_read(&sleepmon_access);
+	return ret;
 }
 
-static int adspsleepmon_device_release(struct inode *inode, struct file *fp)
+static int sleepmon_release(struct inode *inode, struct file *fp)
 {
 	struct adspsleepmon_file *fl = (struct adspsleepmon_file *)fp->private_data;
 	u32 num_sessions = 0, num_lpi_sessions = 0, delay = 0;
@@ -1448,7 +1407,7 @@ static int adspsleepmon_device_release(struct inode *inode, struct file *fp)
 	return 0;
 }
 
-static long adspsleepmon_device_ioctl(struct file *file,
+static long sleepmon_ioctl(struct file *file,
 								unsigned int ioctl_num,
 								unsigned long ioctl_param)
 {
@@ -1667,7 +1626,34 @@ bail:
 	return ret;
 }
 
+static int adspsleepmon_device_release(struct inode *inode, struct file *fp)
+{
+	struct adspsleepmon_file *fl = fp->private_data;
+	int ret = 0;
+
+	down_read(&sleepmon_access);
+	if (sleepmon_ready && fl && fl->generation == sleepmon_generation)
+		ret = sleepmon_release(inode, fp);
+	else
+		kfree(fl);
+	up_read(&sleepmon_access);
+	return ret;
+}
+
+static long adspsleepmon_device_ioctl(struct file *fp, unsigned int cmd, unsigned long arg)
+{
+	struct adspsleepmon_file *fl = fp->private_data;
+	long ret = -ENODEV;
+
+	down_read(&sleepmon_access);
+	if (sleepmon_ready && fl && fl->generation == sleepmon_generation)
+		ret = sleepmon_ioctl(fp, cmd, arg);
+	up_read(&sleepmon_access);
+	return ret;
+}
+
 static const struct file_operations fops = {
+	.owner = THIS_MODULE,
 	.open = adspsleepmon_device_open,
 	.release = adspsleepmon_device_release,
 	.unlocked_ioctl = adspsleepmon_device_ioctl,
@@ -1687,25 +1673,38 @@ static const struct rpmsg_device_id sleepmon_rpmsg_match[] = {
 
 static int sleepmon_rpmsg_probe(struct rpmsg_device *dev)
 {
-	/* Populate child nodes as platform devices */
-	of_platform_populate(dev->dev.of_node, NULL, NULL, &dev->dev);
-	g_adspsleepmon.rpmsgdev = dev;
+	struct adspsleepmon *me = &g_adspsleepmon;
+	int ret;
 
-	if (!g_adspsleepmon.adsp_rproc &&
-			g_adspsleepmon.adsp_rproc_phandle) {
-		g_adspsleepmon.adsp_rproc = rproc_get_by_phandle(
-				g_adspsleepmon.adsp_rproc_phandle);
+	/* A name-matched channel may have no OF node. Never populate the root. */
+	if (dev->dev.of_node && of_get_available_child_count(dev->dev.of_node)) {
+		ret = devm_of_platform_populate(&dev->dev);
+		if (ret)
+			return ret;
 	}
-
-	return adspsleepmon_smem_init();
+	ret = adspsleepmon_smem_init();
+	if (ret)
+		return ret;
+	mutex_lock(&me->rpmsg_dev_lock);
+	if (me->rpmsgdev)
+		ret = -EBUSY;
+	else
+		me->rpmsgdev = dev;
+	mutex_unlock(&me->rpmsg_dev_lock);
+	return ret;
 }
 
 static void sleepmon_rpmsg_remove(struct rpmsg_device *dev)
 {
-	mutex_lock(&g_adspsleepmon.rpmsg_dev_lock);
-	g_adspsleepmon.rpmsgdev = NULL;
-	g_adspsleepmon.adsp_version = 0;
-	mutex_unlock(&g_adspsleepmon.rpmsg_dev_lock);
+	struct adspsleepmon *me = &g_adspsleepmon;
+
+	mutex_lock(&me->rpmsg_dev_lock);
+	if (me->rpmsgdev == dev) {
+		me->rpmsgdev = NULL;
+		WRITE_ONCE(me->adsp_version, 0);
+		sleepmon_finish_reply(NULL);
+	}
+	mutex_unlock(&me->rpmsg_dev_lock);
 }
 
 static struct rpmsg_driver sleepmon_rpmsg_client = {
@@ -1723,21 +1722,20 @@ static int adsp_sleepmon_ssr_notifier(struct notifier_block *nb, unsigned long a
 {
 	struct adspsleepmon *adsp_sleepmon = container_of(nb, struct adspsleepmon, nb);
 	struct qcom_ssr_notify_data *notify_data = data;
-	static bool is_subsystem_crashed;
 
 	mutex_lock(&adsp_sleepmon->rpmsg_dev_lock);
 	switch (action) {
 	case QCOM_SSR_BEFORE_SHUTDOWN:
 		if (adsp_sleepmon->ssr_requested && notify_data && notify_data->crashed)
-			is_subsystem_crashed = true;
+			adsp_sleepmon->recovery_pending = true;
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
-		if (adsp_sleepmon->ssr_requested && is_subsystem_crashed &&
+		if (adsp_sleepmon->ssr_requested && adsp_sleepmon->recovery_pending &&
 		    adsp_sleepmon->adsp_rproc) {
 			pr_info("Resetting recovery flag for ADSP SSR\n");
 			/* No need to hold rproc lock as this callback run with rproc lock */
 			qcom_rproc_update_recovery_status(adsp_sleepmon->adsp_rproc, false, false);
-			is_subsystem_crashed = false;
+			adsp_sleepmon->recovery_pending = false;
 			adsp_sleepmon->ssr_requested = false;
 		}
 		break;
@@ -1747,71 +1745,86 @@ static int adsp_sleepmon_ssr_notifier(struct notifier_block *nb, unsigned long a
 	return NOTIFY_OK;
 }
 
-static int adspsleepmon_driver_probe(struct platform_device *pdev)
+static void sleepmon_create_debugfs(struct device *dev)
+{
+	struct dentry *dir = debugfs_create_dir("adspsleepmon", NULL);
+
+	if (IS_ERR_OR_NULL(dir))
+		return;
+	g_adspsleepmon.debugfs_dir = dir;
+	if (g_adspsleepmon.b_config_panic_lpm ||
+			g_adspsleepmon.b_config_panic_lpi) {
+		g_adspsleepmon.debugfs_panic_file =
+				debugfs_create_file("panic-state",
+				 0644, g_adspsleepmon.debugfs_dir, NULL, &panic_state_fops);
+
+		if (IS_ERR_OR_NULL(g_adspsleepmon.debugfs_panic_file))
+			dev_err(dev, "Unable to create file in debugfs\n");
+	}
+
+	g_adspsleepmon.debugfs_read_panic_state =
+			debugfs_create_file("read_panic_state",
+			 0444, g_adspsleepmon.debugfs_dir, NULL, &read_panic_state_fops);
+
+	if (IS_ERR_OR_NULL(g_adspsleepmon.debugfs_read_panic_state))
+		dev_err(dev, "Unable to create read panic state file in debugfs\n");
+
+	g_adspsleepmon.debugfs_master_stats =
+			debugfs_create_file("master_stats",
+			 0444, g_adspsleepmon.debugfs_dir, NULL, &master_stats_fops);
+
+	if (IS_ERR_OR_NULL(g_adspsleepmon.debugfs_master_stats))
+		dev_err(dev, "Failed to create debugfs file for master stats\n");
+
+	g_adspsleepmon.debugfs_adsp_panic_file =
+			debugfs_create_file("adsp_panic_state",
+			0644, g_adspsleepmon.debugfs_dir, NULL, &adsp_panic_state_fops);
+
+	if (IS_ERR_OR_NULL(g_adspsleepmon.debugfs_adsp_panic_file))
+		dev_err(dev, "Unable to create ADSP panic state file in debugfs\n");
+
+	g_adspsleepmon.debugfs_read_adsp_panic_state =
+			debugfs_create_file("read_adsp_panic_state",
+			0444, g_adspsleepmon.debugfs_dir, NULL, &read_adsp_panic_state_fops);
+
+	if (IS_ERR_OR_NULL(g_adspsleepmon.debugfs_read_adsp_panic_state))
+		dev_err(dev, "Unable to create ADSP panic state read file in debugfs\n");
+}
+
+/* No public operations are running. The endpoint, SSR notifier and worker
+ * have all stopped before dropping the remote processor reference.
+ */
+static void sleepmon_put_remote(struct adspsleepmon *me)
+{
+	if (me->adsp_rproc) {
+		if (me->ssr_requested)
+			qcom_rproc_update_recovery_status(me->adsp_rproc, false, true);
+		rproc_put(me->adsp_rproc);
+		me->adsp_rproc = NULL;
+	}
+}
+
+static int sleepmon_start(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	int ret = 0;
 	struct adspsleepmon *me = &g_adspsleepmon;
-	void *notifier;
+	int ret;
 
-	mutex_init(&g_adspsleepmon.lock);
-	mutex_init(&g_adspsleepmon.rpmsg_dev_lock);
-	/*
-	 * Initialize dtsi config
-	 */
+	memset(me, 0, sizeof(*me));
+	mutex_init(&me->lock);
+	mutex_init(&me->rpmsg_dev_lock);
+	mutex_init(&me->smem_lock);
+	mutex_init(&me->query_lock);
+	spin_lock_init(&me->reply_lock);
+	init_completion(&me->sem);
+	INIT_HLIST_HEAD(&me->audio_clients);
+	timer_setup(&adspsleep_timer, adspsleepmon_timer_cb, 0);
 	g_adspsleepmon.lpm_wait_time = ADSPSLEEPMON_LPM_WAIT_TIME;
 	g_adspsleepmon.lpi_wait_time = ADSPSLEEPMON_LPI_WAIT_TIME;
 	g_adspsleepmon.lpm_wait_time_overall = ADSPSLEEPMON_LPM_WAIT_TIME_OVERALL;
 	g_adspsleepmon.min_required_resumes = ADSPSLEEPMON_MIN_REQUIRED_RESUMES;
 	g_adspsleepmon.b_config_panic_lpm = false;
 	g_adspsleepmon.b_config_panic_lpi = false;
-
-	g_adspsleepmon.worker_task = kthread_run(adspsleepmon_worker,
-					NULL, "adspsleepmon-worker");
-
-	if (!g_adspsleepmon.worker_task) {
-		dev_err(dev, "Failed to create kernel thread\n");
-		return -ENOMEM;
-	}
-
-	INIT_HLIST_HEAD(&g_adspsleepmon.audio_clients);
-	ret = alloc_chrdev_region(&me->devno, 0, 1, ADSPSLEEPMON_DEVICE_NAME_LOCAL);
-
-	if (ret != 0) {
-		dev_err(dev, "Failed to allocate char device region\n");
-		goto rpmsg_bail;
-	}
-
-	cdev_init(&me->cdev, &fops);
-	me->cdev.owner = THIS_MODULE;
-	ret = cdev_add(&me->cdev, MKDEV(MAJOR(me->devno), 0), 1);
-
-	if (ret != 0) {
-		dev_err(dev, "Failed to add cdev\n");
-		goto cdev_bail;
-	}
-
-	me->class = class_create("adspsleepmon");
-
-	if (IS_ERR(me->class)) {
-		dev_err(dev, "Failed to create a class\n");
-		goto class_bail;
-	}
-
-	me->dev = device_create(me->class, NULL,
-			MKDEV(MAJOR(me->devno), 0), NULL, ADSPSLEEPMON_DEVICE_NAME_LOCAL);
-
-	if (IS_ERR_OR_NULL(me->dev)) {
-		dev_err(dev, "Failed to create a device\n");
-		goto device_bail;
-	}
-
-	g_adspsleepmon.debugfs_dir = debugfs_create_dir("adspsleepmon", NULL);
-
-	if (!g_adspsleepmon.debugfs_dir) {
-		dev_err(dev, "Failed to create debugfs directory for adspsleepmon\n");
-		goto debugfs_bail;
-	}
 
 	g_adspsleepmon.b_config_panic_lpm = of_property_read_bool(dev->of_node,
 			"qcom,enable_panic_lpm");
@@ -1854,98 +1867,117 @@ static int adspsleepmon_driver_probe(struct platform_device *pdev)
 	g_adspsleepmon.b_panic_lpm = g_adspsleepmon.b_config_panic_lpm;
 	g_adspsleepmon.b_panic_lpi = g_adspsleepmon.b_config_panic_lpi;
 
-	if (g_adspsleepmon.b_config_panic_lpm ||
-			g_adspsleepmon.b_config_panic_lpi) {
-		g_adspsleepmon.debugfs_panic_file =
-				debugfs_create_file("panic-state",
-				 0644, g_adspsleepmon.debugfs_dir, NULL, &panic_state_fops);
-
-		if (!g_adspsleepmon.debugfs_panic_file)
-			dev_err(dev, "Unable to create file in debugfs\n");
+	if (me->adsp_rproc_phandle) {
+		me->adsp_rproc = rproc_get_by_phandle(me->adsp_rproc_phandle);
+		if (!me->adsp_rproc)
+			return -EPROBE_DEFER;
 	}
 
-	g_adspsleepmon.debugfs_read_panic_state =
-			debugfs_create_file("read_panic_state",
-			 0444, g_adspsleepmon.debugfs_dir, NULL, &read_panic_state_fops);
-
-	if (!g_adspsleepmon.debugfs_read_panic_state)
-		dev_err(dev, "Unable to create read panic state file in debugfs\n");
-
-	g_adspsleepmon.debugfs_master_stats =
-			debugfs_create_file("master_stats",
-			 0444, g_adspsleepmon.debugfs_dir, NULL, &master_stats_fops);
-
-	if (!g_adspsleepmon.debugfs_master_stats)
-		dev_err(dev, "Failed to create debugfs file for master stats\n");
-
-	g_adspsleepmon.debugfs_adsp_panic_file =
-			debugfs_create_file("adsp_panic_state",
-			0644, g_adspsleepmon.debugfs_dir, NULL, &adsp_panic_state_fops);
-
-	if (!g_adspsleepmon.debugfs_adsp_panic_file)
-		dev_err(dev, "Unable to create ADSP panic state file in debugfs\n");
-
-	g_adspsleepmon.debugfs_read_adsp_panic_state =
-			debugfs_create_file("read_adsp_panic_state",
-			0444, g_adspsleepmon.debugfs_dir, NULL, &read_adsp_panic_state_fops);
-
-	if (!g_adspsleepmon.debugfs_read_adsp_panic_state)
-		dev_err(dev, "Unable to create ADSP panic state read file in debugfs\n");
-
+	me->worker_task = kthread_run(adspsleepmon_worker, NULL, "adspsleepmon-worker");
+	if (IS_ERR(me->worker_task)) {
+		ret = PTR_ERR(me->worker_task);
+		goto put_remote;
+	}
+	ret = register_pm_notifier(&adsp_sleepmon_pm_nb);
+	if (ret)
+		goto stop_worker;
+	me->nb.notifier_call = adsp_sleepmon_ssr_notifier;
+	me->notifier = qcom_register_ssr_notifier("lpass", &me->nb);
+	if (IS_ERR_OR_NULL(me->notifier)) {
+		ret = me->notifier ? PTR_ERR(me->notifier) : -ENODEV;
+		goto unregister_pm;
+	}
 	ret = register_rpmsg_driver(&sleepmon_rpmsg_client);
-
-	if (ret) {
-		dev_err(dev, "Failed registering rpmsg driver with return %d\n",
-				ret);
-		goto rpmsg_bail;
+	if (ret)
+		goto unregister_ssr;
+	ret = alloc_chrdev_region(&me->devno, 0, 1, ADSPSLEEPMON_DEVICE_NAME_LOCAL);
+	if (ret)
+		goto unregister_rpmsg;
+	me->class = class_create("adspsleepmon");
+	if (IS_ERR(me->class)) {
+		ret = PTR_ERR(me->class);
+		goto free_region;
 	}
-	g_adspsleepmon.b_rpmsg_register = true;
-	init_completion(&g_adspsleepmon.sem);
-
-	g_adspsleepmon.nb.notifier_call = adsp_sleepmon_ssr_notifier;
-	notifier = qcom_register_ssr_notifier("lpass", &g_adspsleepmon.nb);
-	if (IS_ERR(notifier))
-		goto ssr_notifier_fail;
-
-	g_adspsleepmon.notifier = notifier;
-
-	dev_info(dev, "ADSP sleep monitor probe called\n");
+	me->cdev = cdev_alloc();
+	if (!me->cdev) {
+		ret = -ENOMEM;
+		goto destroy_class;
+	}
+	me->cdev->ops = &fops;
+	me->cdev->owner = THIS_MODULE;
+	ret = cdev_add(me->cdev, me->devno, 1);
+	if (ret) {
+		kobject_put(&me->cdev->kobj);
+		goto destroy_class;
+	}
+	me->dev = device_create(me->class, NULL, me->devno, NULL, ADSPSLEEPMON_DEVICE_NAME_LOCAL);
+	if (IS_ERR(me->dev)) {
+		ret = PTR_ERR(me->dev);
+		goto del_cdev;
+	}
+	sleepmon_create_debugfs(dev);
 	return 0;
 
-ssr_notifier_fail:
-	unregister_rpmsg_driver(&sleepmon_rpmsg_client);
-rpmsg_bail:
-	debugfs_remove_recursive(g_adspsleepmon.debugfs_dir);
-debugfs_bail:
-	device_destroy(g_adspsleepmon.class, g_adspsleepmon.cdev.dev);
-device_bail:
+del_cdev:
+	cdev_del(me->cdev);
+destroy_class:
 	class_destroy(me->class);
-class_bail:
-	cdev_del(&me->cdev);
-cdev_bail:
+free_region:
 	unregister_chrdev_region(me->devno, 1);
+unregister_rpmsg:
+	unregister_rpmsg_driver(&sleepmon_rpmsg_client);
+unregister_ssr:
+	qcom_unregister_ssr_notifier(me->notifier, &me->nb);
+unregister_pm:
+	unregister_pm_notifier(&adsp_sleepmon_pm_nb);
+stop_worker:
+	timer_shutdown_sync(&adspsleep_timer);
+	kthread_stop(me->worker_task);
+put_remote:
+	sleepmon_put_remote(me);
+	return ret;
+}
+
+static int adspsleepmon_driver_probe(struct platform_device *pdev)
+{
+	int ret = -EBUSY;
+
+	mutex_lock(&sleepmon_binding);
+	if (!sleepmon_bound) {
+		ret = sleepmon_start(pdev);
+		if (!ret) {
+			down_write(&sleepmon_access);
+			sleepmon_generation++;
+			sleepmon_ready = true;
+			up_write(&sleepmon_access);
+			sleepmon_bound = true;
+		}
+	}
+	mutex_unlock(&sleepmon_binding);
 	return ret;
 }
 
 static int adspsleepmon_driver_remove(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
+	struct adspsleepmon *me = &g_adspsleepmon;
 
-	qcom_unregister_ssr_notifier(g_adspsleepmon.notifier, &g_adspsleepmon.nb);
-	device_destroy(g_adspsleepmon.class, g_adspsleepmon.cdev.dev);
-	class_destroy(g_adspsleepmon.class);
-	cdev_del(&g_adspsleepmon.cdev);
-	unregister_chrdev_region(g_adspsleepmon.devno, 1);
-	debugfs_remove_recursive(g_adspsleepmon.debugfs_dir);
+	mutex_lock(&sleepmon_binding);
+	down_write(&sleepmon_access);
+	sleepmon_ready = false;
+	up_write(&sleepmon_access);
+	cdev_del(me->cdev);
+	device_destroy(me->class, me->devno);
+	class_destroy(me->class);
+	unregister_chrdev_region(me->devno, 1);
+	debugfs_remove_recursive(me->debugfs_dir);
+	unregister_rpmsg_driver(&sleepmon_rpmsg_client);
+	qcom_unregister_ssr_notifier(me->notifier, &me->nb);
 	unregister_pm_notifier(&adsp_sleepmon_pm_nb);
-
-	if (g_adspsleepmon.b_rpmsg_register) {
-		unregister_rpmsg_driver(&sleepmon_rpmsg_client);
-		g_adspsleepmon.rpmsgdev = NULL;
-		g_adspsleepmon.adsp_version = 0;
-	}
-
-	dev_info(dev, "ADSP sleep monitor remove called\n");
+	timer_shutdown_sync(&adspsleep_timer);
+	kthread_stop(me->worker_task);
+	sleepmon_put_remote(me);
+	sleepmon_bound = false;
+	mutex_unlock(&sleepmon_binding);
 	return 0;
 }
 

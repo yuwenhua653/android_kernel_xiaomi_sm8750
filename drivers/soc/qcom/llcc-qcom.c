@@ -1654,9 +1654,48 @@ static int qcom_llcc_cfg_program(struct platform_device *pdev,
 	return ret;
 }
 
+/* EDAC is registered manually, so OF depopulation does not release it. */
+static void qcom_llcc_unregister_edac(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static void qcom_llcc_register_children(struct device *dev, bool no_edac)
+{
+	struct platform_device *llcc_edac;
+	int ret;
+
+	/*
+	 * On some platforms, the access to EDAC registers will be locked by
+	 * the bootloader. So probing the EDAC driver will result in a crash.
+	 * Hence, disable the creation of EDAC platform device for the
+	 * problematic platforms.
+	 */
+	if (!no_edac) {
+		llcc_edac = platform_device_register_data(dev,
+						"qcom_llcc_edac", -1, drv_data,
+						sizeof(*drv_data));
+		if (IS_ERR(llcc_edac)) {
+			dev_err(dev, "Failed to register LLCC EDAC child: %ld\n",
+				PTR_ERR(llcc_edac));
+		} else if (devm_add_action_or_reset(dev, qcom_llcc_unregister_edac, llcc_edac)) {
+			dev_err(dev, "Failed to manage LLCC EDAC child\n");
+		}
+	}
+
+	/* Keep the cache controller available if optional children fail. */
+	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
+	if (ret) {
+		of_platform_depopulate(dev);
+		dev_err(dev, "Failed to populate LLCC children: %d\n", ret);
+	}
+}
+
 static int qcom_llcc_remove(struct platform_device *pdev)
 {
-	/* Set the global pointer to a error code to avoid referencing it */
+	/* The child monitor uses the parent's regmaps until its work drains. */
+	of_platform_depopulate(&pdev->dev);
+	platform_set_drvdata(pdev, NULL);
 	drv_data = ERR_PTR(-ENODEV);
 	return 0;
 }
@@ -1685,7 +1724,6 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 	u32 num_banks;
 	struct device *dev = &pdev->dev;
 	int ret, i;
-	struct platform_device *llcc_edac;
 	const struct qcom_llcc_config *cfg;
 	const struct llcc_slice_config *llcc_cfg;
 	u32 sz;
@@ -1720,6 +1758,10 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 
 	num_banks &= LLCC_LB_CNT_MASK;
 	num_banks >>= LLCC_LB_CNT_SHIFT;
+	if (!num_banks) {
+		ret = -ENODEV;
+		goto err;
+	}
 	drv_data->num_banks = num_banks;
 
 	drv_data->regmaps = devm_kcalloc(dev, num_banks, sizeof(*drv_data->regmaps), GFP_KERNEL);
@@ -1803,25 +1845,11 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 
 	drv_data->ecc_irq = platform_get_irq_optional(pdev, 0);
 
-	/*
-	 * On some platforms, the access to EDAC registers will be locked by
-	 * the bootloader. So probing the EDAC driver will result in a crash.
-	 * Hence, disable the creation of EDAC platform device for the
-	 * problematic platforms.
-	 */
-	if (!cfg->no_edac) {
-		llcc_edac = platform_device_register_data(&pdev->dev,
-						"qcom_llcc_edac", -1, drv_data,
-						sizeof(*drv_data));
-		if (IS_ERR(llcc_edac))
-			dev_err(dev, "Failed to register llcc edac driver\n");
-	}
-
-	if (of_platform_populate(dev->of_node, NULL, NULL, dev) < 0)
-		dev_err(dev, "llcc populate failed!!\n");
+	qcom_llcc_register_children(dev, cfg->no_edac);
 
 	return 0;
 err:
+	platform_set_drvdata(pdev, NULL);
 	drv_data = ERR_PTR(-ENODEV);
 	return ret;
 }
